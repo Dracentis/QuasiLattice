@@ -21,6 +21,10 @@
             overflow-x: hidden;
         }
 
+        table {
+            word-break: break-all;
+        }
+
         .clickable {
             cursor: pointer;
             -webkit-touch-callout: none;
@@ -172,7 +176,7 @@
                 </th>
             </tr>
         </thead>
-        <tbody id="body"></tbody>
+        <tbody id="_table-body"></tbody>
     </table>
     </div>
 
@@ -211,7 +215,7 @@
                 return ascending ? cmp : -cmp;
             });
 
-            document.getElementById('body').innerHTML = sorted.map(item => `
+            document.getElementById('_table-body').innerHTML = sorted.map(item => `
                 <tr>
                     <td class="uuid">${item.id}</td>
                     <td>${item.created.toLocaleString('en-US', { dateStyle: 'short', timeStyle: 'short' })}</td>

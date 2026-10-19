@@ -37,6 +37,19 @@ def _is_full_html_document(markup: str) -> bool:
     prefix = markup.lstrip().lstrip("\ufeff")[:512].lower()
     return prefix.startswith(("<!doctype html", "<html"))
 
+@router.get("/api/entry/raw")
+@router.get("/api/entry/raw/{entry_alias:path}")
+def get_entry_raw(entry_alias: str | None = None, q: str | None = None):
+    """Returns the raw binary data for an entry."""
+    with quasilattice.database.connection() as connection:
+        cursor = connection.cursor()
+        if isinstance(entry_alias, str):
+            entry_alias = quasilattice.database.resolve_entry_alias(cursor, entry_alias)
+        else:
+            pass
+            # TODO: check for entry_aliases pass as json in body
+        return entry_bytes
+
 
 @router.get("/api/entry/json")
 @router.get("/api/entries/json")
@@ -46,10 +59,18 @@ def get_entry_json(entry_alias: str | None = None, q: str | None = None):
     """Returns the canonical json for an entry."""
     with quasilattice.database.connection() as connection:
         cursor = connection.cursor()
-        if isinstance(entry_alias, uuid.UUID):
-            entry_alias = entry_alias.bytes
-        elif isinstance(entry_alias, str):
+        if isinstance(entry_alias, str):
             entry_alias = quasilattice.database.resolve_entry_alias(cursor, entry_alias)
+        else:
+            pass
+            # TODO: check for entry_aliases pass as json in body
+        # entry_ids = resolve_entry_aliases(cursor, entry_aliases, limit)
+        # entry_access = read_read_accesses_by_ids(entry_ids.values())
+        # for entry_id in list(entry_ids):
+        #   if has_read_access(entry_id):
+        #       del entry_ids[entry_id]
+        # entries = read_entries_by_id(entry_ids.values())
+        # return {alias: entries[entry_id] for alias, entry_id in entry_ids}
         entry_dict = quasilattice.database.read_entry_by_id(cursor, entry_alias)
         if entry_dict is None:
             raise fastapi.HTTPException(status_code=404, detail="Entry not found.")
@@ -172,7 +193,6 @@ def get_entry(request: fastapi.Request, entry_alias: str):
         cursor = connection.cursor()
         entry_id = quasilattice.database.resolve_entry_alias(cursor, entry_alias)
         entry_dict = quasilattice.database.read_entry_by_id(cursor, entry_id)
-        print(entry_alias)
         if entry_dict is None:
             file_dir = os.path.join(
                 quasilattice.config["quasilattice"]["files_dir"], entry_id.hex()[0:3]

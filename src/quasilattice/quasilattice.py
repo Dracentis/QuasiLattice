@@ -398,7 +398,22 @@ def entries(
     with quasilattice.database.connection() as connection:
         cursor = connection.cursor()
 
-        # user passed an empty list, read all entries
+        # if user passes a str, treat it as a filter
+        if isinstance(entry_ids, str):
+            entry = quasilattice.database.read_entry_by_id(
+                cursor, entry_ids, include_deleted
+            )
+            if entry:
+                return entry
+            return quasilattice.database.read_entries_by_filter(
+                cursor,
+                entry_ids,
+                limit,
+                False,
+                include_deleted,
+            )
+
+        # if user passes an empty list, read all entries
         if entry_ids is None or len(entry_ids) == 0:
             entries_by_hash = quasilattice.database.read_all_entries(
                 cursor, limit, include_deleted
@@ -427,69 +442,7 @@ def entries(
                 cursor, list(entry_uuids), limit, include_deleted
             )
 
-        if isinstance(entry_ids, str):
-            entry = quasilattice.database.read_entry_by_id(
-                cursor, entry_ids, include_deleted
-            )
-            if entry:
-                return entry
-            return quasilattice.database.read_entries_by_filter(
-                cursor,
-                entry_ids,
-                limit,
-                False,
-                include_deleted,
-            )
-
-        entry_uuids: list[bytes] = []
-        entry_hashes: list[bytes] = []
-        entry_aliases: list[str] = []
-        for entry_id in entry_ids:
-            if isinstance(entry_id, str):
-                entry_aliases.append(entry_id)
-            else:
-                if isinstance(entry_id, uuid.UUID):
-                    entry_id = entry_id.bytes
-                if len(entry_id) == 16:
-                    entry_uuids.append(entry_id)
-                elif len(entry_id) == 32:
-                    entry_hashes.append(entry_id)
-        alias_rows = quasilattice.database.read_alias_rows_by_alias(
-            cursor, entry_aliases, limit
-        )
-
-        found_aliases = []
-        for alias_row in alias_rows:
-            if alias_row["entry_uuid"] is not None:
-                entry_uuids.append()
-                found_aliases.append(
-                    alias_row["alias"]
-                    if config["quasilattice"]["case_sensitive_aliases"]
-                    else alias_row["alias"].lower()
-                )
-            elif alias_row["entry_hash"] is not None:
-                entry_hashes.append()
-                found_aliases.append(alias_row["alias"])
-
-        for entry_alias in entry_aliases:  # process remaining aliases
-            if entry_alias.lower() not in found_aliases:
-                try:
-                    entry_alias = "".join(
-                        c for c in entry_alias if c in "0123456789abcdefABCDEF"
-                    )
-                    entry_alias = bytes.fromhex(entry_alias)
-                    if len(entry_alias) == 16:
-                        entry_uuids.append(entry_alias)
-                    elif len(entry_alias) == 32:
-                        entry_hashes.append(entry_alias)
-                except (TypeError, ValueError):
-                    pass
-
-        return quasilattice.database.read_entries_by_uuid(
-            cursor, entry_uuids, limit, include_deleted
-        ) | quasilattice.database.read_entries_by_hash(
-            cursor, entry_hashes, limit, include_deleted
-        )
+        return quasilattice.database.read_entries_by_id(cursor,entry_ids,limit,include_deleted)
 
 
 def entry_versions(
@@ -712,19 +665,17 @@ def file(file_id: uuid.UUID | str | bytes):
             file_id = file_id.bytes
         elif isinstance(file_id, str):
             file_id = quasilattice.database.resolve_entry_alias(cursor, file_id)
-        entry_dict = quasilattice.database.read_entry_by_id(cursor, file_id)
-    if entry_dict is None:
-        file_dir = os.path.join(config["quasilattice"]["files_dir"], file_id.hex()[0:3])
+        entry = quasilattice.database.read_entry_by_id(cursor, file_id)
+    if entry is None:
+        file_dir = quasilattice.database.file_dir_for_hash(file_id)
         with open(os.path.join(file_dir, file_id.hex() + ".file"), "r") as file_handle:
             yield file_handle
-    if "file_hash" not in entry_dict or not isinstance(entry_dict["file_hash"], str):
+    if not isinstance(entry, dict) or "file_hash" not in entry or not isinstance(entry["file_hash"], str):
         raise FileNotFoundError(f"Entry {file_id} not a file.")
     else:
-        file_dir = os.path.join(
-            config["quasilattice"]["files_dir"], entry_dict["file_hash"][0:3]
-        )
+        file_dir = quasilattice.database.file_dir_for_hash(entry["file_hash"])
         with open(
-            os.path.join(file_dir, entry_dict["file_hash"] + ".file"), "r"
+            os.path.join(file_dir, entry["file_hash"] + ".file"), "r"
         ) as file_handle:
             yield file_handle
 
@@ -808,13 +759,16 @@ def add_file(
         if as_reference:
             quasilattice.database.reference_file(cursor, file_hash, path_to_file, False)
         else:
-            file_dir = os.path.join(
-                config["quasilattice"]["files_dir"], file_hash.hex()[0:3]
-            )
-            os.makedirs(file_dir, exist_ok=True)
-            shutil.copy2(
-                path_to_file, os.path.join(file_dir, file_hash.hex() + ".file")
-            )
+            if os.stat(path_to_file).st_size / 1024.0 >= 10:
+                file_dir = quasilattice.database.file_dir_for_hash(file_hash.hex())
+                os.makedirs(file_dir, exist_ok=True)
+                shutil.copy2(
+                    path_to_file, os.path.join(file_dir, file_hash.hex() + ".file")
+                )
+            else:
+                with open(path_to_file, "rb") as file:
+                    raw_bytes = file.read()
+                quasilattice.database.write_entry(cursor,raw_bytes,edited_by,api_key_id)
         connection.commit()
     return entry_id
 

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import contextlib
+import datetime
 import hashlib
 import json
 import logging
 import math
+import numbers
 import os
 import random
 import sqlite3
@@ -12,22 +14,13 @@ import time
 import typing
 import uuid
 
+import msgpack
 import rfc8785
 import zstandard
 
 import quasilattice
 
-ENTRY_COLUMNS = {
-    "uuid": uuid.UUID,
-    "timestamp": float,
-    "edited_by": str,
-    "is_file": bool,
-    "file_hash": bytes,
-    "file_name": str,
-    "markup_language": str,
-    "title": str,
-    "content": str,
-}
+CURRENT_SCHEMA_VERSION = 1
 
 logger = logging.getLogger("quasilattice")
 
@@ -78,7 +71,7 @@ def validate_database(db_path=None):
                 )
                 sql_cursor.execute(
                     "INSERT OR REPLACE INTO info VALUES(?, ?) ",
-                    ("database_schema_version", "1"),
+                    ("database_schema_version", CURRENT_SCHEMA_VERSION),
                 )
 
             # create users table
@@ -131,22 +124,19 @@ def validate_database(db_path=None):
                         hash BLOB PRIMARY KEY NOT NULL,
                         uuid BLOB,
                         timestamp FLOAT,
-                        edited_by TEXT,
-                        is_file INTEGER,
-                        file_hash BLOB,
-                        file_name TEXT,
-                        markup_language TEXT,
-                        title TEXT,
-                        content TEXT,
-                        metadata TEXT,
-                        metadata_zstd BLOB,
-                        CHECK (
-                            (metadata IS NOT NULL AND metadata_zstd IS NULL)
-                            OR (metadata IS NULL AND metadata_zstd IS NOT NULL)
-                        )
+                        data BLOB,
+                        data_zstd BLOB,
+                        read_access TEXT,
+                        CHECK (data IS NULL OR data_zstd IS NULL)
                     )""")
                 sql_cursor.execute("""
-                    CREATE INDEX index_entries_uuid_time_hash ON entries(uuid, timestamp DESC, hash DESC)
+                    CREATE INDEX IF NOT EXISTS index_entries_uuid_time_hash ON entries(uuid, timestamp DESC, hash DESC)
+                """)
+                sql_cursor.execute("""
+                    CREATE INDEX IF NOT EXISTS index_entries_access_uuid_time_hash ON entries(read_access, uuid, timestamp DESC, hash DESC)
+                """)
+                sql_cursor.execute("""
+                    CREATE INDEX IF NOT EXISTS index_entries_access_hash_time ON entries(read_access, hash DESC)
                 """)
 
             # create edit_log table
@@ -163,6 +153,7 @@ def validate_database(db_path=None):
                         edited_by TEXT,
                         api_key_id TEXT,
                         hash BLOB NOT NULL,
+                        read_access TEXT,
                         PRIMARY KEY (entry_hash, timestamp)
                     )""")
                 sql_cursor.execute("""
@@ -188,6 +179,7 @@ def validate_database(db_path=None):
                         edited_by TEXT,
                         api_key_id TEXT,
                         hash BLOB NOT NULL,
+                        read_access TEXT,
                         PRIMARY KEY (alias, timestamp)
                         CHECK (entry_uuid IS NULL OR entry_hash IS NULL)
                     )""")
@@ -252,17 +244,6 @@ def validate_database(db_path=None):
                     "CREATE INDEX index_write_access_timestamp ON write_access(timestamp)"
                 )
 
-            # create small_files table
-            sql_cursor.execute(
-                """SELECT name FROM sqlite_master WHERE type='table' AND name='small_files';"""
-            )
-            if sql_cursor.fetchone() == None:
-                sql_cursor.execute("""
-                    CREATE TABLE small_files (
-                        file_hash BLOB PRIMARY KEY NOT NULL,
-                        data BLOB
-                    )""")
-
             # create referenced_files table
             sql_cursor.execute(
                 """SELECT name FROM sqlite_master WHERE type='table' AND name='referenced_files';"""
@@ -288,6 +269,7 @@ def validate_database(db_path=None):
                         key TEXT NOT NULL,
                         value TEXT,
                         parent_uuid BLOB,
+                        read_access TEXT,
                         FOREIGN KEY (parent_uuid) REFERENCES metadata_tree(uuid)
                     )""")
                 sql_cursor.execute("""
@@ -339,17 +321,28 @@ def update_info(cursor: sqlite3.Cursor):
         ("database_schema_version",),
     )
     database_schema_version_row = cursor.fetchone()
-    if (
-        database_schema_version_row is None
-        or database_schema_version_row["value"] != "1"
-    ):  # only accept the first schema (update this in future updates)
+    if database_schema_version_row is None or database_schema_version_row[
+        "value"
+    ] != str(CURRENT_SCHEMA_VERSION):  # mismatching schema version
         found = (
             None
             if database_schema_version_row is None
             else database_schema_version_row["value"]
         )
-        logger.critical(f"Expected database schema version 1, found {found}")
-        raise RuntimeError(f"Expected database schema version 1, found {found}")
+        if int(found) < CURRENT_SCHEMA_VERSION:
+            # update schema version
+            cursor.execute(
+                "INSERT OR REPLACE INTO info VALUES(?, ?) ",
+                ("database_schema_version", CURRENT_SCHEMA_VERSION),
+            )
+        else:
+            # schema version from the future!!
+            logger.critical(
+                f"Expected database schema version {CURRENT_SCHEMA_VERSION}, found {found}"
+            )
+            raise RuntimeError(
+                f"Expected database schema version {CURRENT_SCHEMA_VERSION}, found {found}"
+            )
     cursor.execute(
         "INSERT OR REPLACE INTO info VALUES(?, ?) ",
         ("quasilattice_version", quasilattice.__version__),
@@ -533,17 +526,17 @@ def convert_user_to_dict(user_tuple: sqlite3.Row | tuple) -> dict:
 
 
 # region api_keys
-def read_api_key(cursor: sqlite3.Cursor, id: str) -> sqlite3.Row | None:
+def read_api_keys(cursor: sqlite3.Cursor) -> list[sqlite3.Row]:
+    cursor.execute("SELECT * FROM api_keys WHERE 1=1")
+    return cursor.fetchall()
+
+
+def read_api_key_by_id(cursor: sqlite3.Cursor, id: str) -> sqlite3.Row | None:
     cursor.execute(
         "SELECT * FROM api_keys WHERE id = ? ORDER BY timestamp DESC LIMIT 1",
         (id,),
     )
     return cursor.fetchone()
-
-
-def read_api_keys(cursor: sqlite3.Cursor) -> list[sqlite3.Row]:
-    cursor.execute("SELECT * FROM api_keys WHERE 1=1")
-    return cursor.fetchall()
 
 
 def read_api_key_by_hashed_key(
@@ -595,7 +588,7 @@ def write_api_key(cursor: sqlite3.Cursor, api_key_data: dict | sqlite3.Row | tup
 def delete_api_key(
     cursor: sqlite3.Cursor, api_key_id: str, edited_by: str, delete_access: bool = False
 ):
-    api_key_data = read_api_key(cursor, api_key_id)
+    api_key_data = read_api_key_by_id(cursor, api_key_id)
     if api_key_data is None or api_key_data["is_deleted"]:
         return  # api_key already deleted
     if delete_access:
@@ -692,18 +685,22 @@ def convert_api_key_to_dict(api_key_tuple: sqlite3.Row | tuple) -> dict:
 
 
 # region entries
-def read_entry_by_uuid(cursor: sqlite3.Cursor, entry_uuid: bytes) -> dict | None:
+def read_entry_by_uuid(
+    cursor: sqlite3.Cursor, entry_uuid: bytes
+) -> dict | list | str | float | int | bool | bytes | None:
     """Returns the most recent (not deleted) version of an entry or None."""
+    # TODO: add auth
     entry_row = read_entry_row_by_uuid(cursor, entry_uuid)
     if entry_row is None:
         return None
-    return convert_entry_row_to_dict(entry_row)
+    return parse_entry_row(entry_row)
 
 
 def read_entry_row_by_uuid(
     cursor: sqlite3.Cursor, entry_uuid: bytes, include_deleted: bool = False
 ) -> sqlite3.Row | None:
     """Returns the most recent (not deleted) version of an entry row or None."""
+    # TODO: add auth
     if include_deleted or (
         "quasilattice" in quasilattice.config
         and "archive_mode" in quasilattice.config["quasilattice"]
@@ -744,67 +741,77 @@ def read_entry_row_by_uuid(
 
 def read_entry_by_hash(
     cursor: sqlite3.Cursor, entry_hash: bytes, include_deleted: bool = False
-) -> dict | None:
+) -> dict | list | str | float | int | bool | bytes | None:
     """Returns a (not deleted) entry by hash or None."""
+    # TODO: add auth
     entry_row = read_entry_row_by_hash(cursor, entry_hash, include_deleted)
     if entry_row is None:
         return None
-    return convert_entry_row_to_dict(entry_row)
+    return parse_entry_row(entry_row)
 
 
 def read_entry_row_by_hash(
     cursor: sqlite3.Cursor, entry_hash: bytes, include_deleted: bool = False
 ) -> sqlite3.Row | None:
     """Returns a (not deleted) entry row by hash or None."""
+    # TODO: add auth
     if include_deleted or (
         "quasilattice" in quasilattice.config
         and "archive_mode" in quasilattice.config["quasilattice"]
         and not quasilattice.config["quasilattice"]["archive_mode"]
     ):
         cursor.execute(
-            "SELECT * FROM entries WHERE hash = ?",
-            (entry_hash,),
+            "SELECT * FROM entries WHERE ( hash = ? ) OR ( SUBSTR(hash,1,16) = ? ) OR ( SUBSTR(hash,17,16) = ? )",
+            (entry_hash,entry_hash,entry_hash),
         )
     else:
         cursor.execute(
             """
             SELECT *
             FROM entries
-            WHERE hash = ?
+            WHERE (( hash = ? ) OR ( SUBSTR(hash,1,16) = ? ) OR ( SUBSTR(hash,17,16) = ? ))
               AND (
                 SELECT is_deletion
                 FROM edit_log
-                WHERE entry_hash = ?
+                WHERE ( entry_hash = ? ) OR ( SUBSTR(entry_hash,1,16) = ? ) OR ( SUBSTR(entry_hash,17,16) = ? )
                 ORDER BY timestamp DESC, is_deletion ASC, entry_hash DESC
                 LIMIT 1
               ) = 0
             """,
-            (entry_hash, entry_hash),
+            (entry_hash, entry_hash, entry_hash, entry_hash, entry_hash, entry_hash),
         )
     return cursor.fetchone()
 
 
 def read_entry_by_id(
-    cursor: sqlite3.Cursor, entry_id: str | bytes, include_deleted: bool = False
-) -> dict | None:
+    cursor: sqlite3.Cursor,
+    entry_id: uuid.UUID | str | bytes,
+    include_deleted: bool = False,
+) -> dict | list | str | float | int | bool | bytes | None:
     """Returns a (not deleted) entry by alias or None."""
+    # TODO: add auth
     entry_row = read_entry_row_by_id(cursor, entry_id, include_deleted)
     if entry_row is None:
         return None
-    return convert_entry_row_to_dict(entry_row)
+    return parse_entry_row(entry_row)
 
 
 def read_entry_row_by_id(
-    cursor: sqlite3.Cursor, entry_id: str | bytes, include_deleted: bool = False
+    cursor: sqlite3.Cursor,
+    entry_id: uuid.UUID | str | bytes,
+    include_deleted: bool = False,
 ) -> sqlite3.Row | None:
     """Returns a (not deleted) entry row by alias or None."""
+    # TODO: add auth
+    if isinstance(entry_id, uuid.UUID):
+        entry_id = entry_id.bytes
     if isinstance(entry_id, str):
         entry_id = resolve_entry_alias(cursor, entry_id)
     if len(entry_id) == 16:
-        return read_entry_row_by_uuid(cursor, entry_id, include_deleted)
-    elif len(entry_id) == 32:
-        return read_entry_row_by_hash(cursor, entry_id, include_deleted)
-    return None
+        entry_row = read_entry_row_by_uuid(cursor, entry_id, include_deleted)
+        if entry_row is not None:
+            return entry_row
+    return read_entry_row_by_hash(cursor, entry_id, include_deleted)
 
 
 def read_entries_by_uuid(
@@ -812,10 +819,11 @@ def read_entries_by_uuid(
     entry_uuids: list[bytes],
     limit: int = 500,
     include_deleted: bool = False,
-) -> dict[str, dict]:
+) -> dict[str, dict | list | str | int | float | bool | bytes]:
     """Returns a list of the most recent (not deleted) versions of multiple entries."""
+    # TODO: add auth
     return {
-        str(uuid.UUID(bytes=row["uuid"])): convert_entry_row_to_dict(row)
+        str(uuid.UUID(bytes=row["uuid"])): parse_entry_row(row)
         for row in read_entry_rows_by_uuid(
             cursor,
             entry_uuids,
@@ -833,6 +841,7 @@ def read_entry_rows_by_uuid(
     order_by_hash: bool = False,
 ) -> list[sqlite3.Row]:
     """Returns a list of the most recent (not deleted) versions of multiple entry rows."""
+    # TODO: add auth
     if not entry_uuids:
         return []
 
@@ -899,10 +908,11 @@ def read_entries_by_hash(
     entry_hashes: list[bytes],
     limit: int = 500,
     include_deleted: bool = False,
-) -> dict[str, dict]:
+) -> dict[str, dict | list | str | float | int | bool | bytes | None]:
     """Returns a dictionary of multiple (not deleted) entries by hashes."""
+    # TODO: add auth
     return {
-        bytes(row["hash"]).hex(): convert_entry_row_to_dict(row)
+        bytes(row["hash"]).hex(): parse_entry_row(row)
         for row in read_entry_rows_by_hash(
             cursor,
             entry_hashes,
@@ -920,6 +930,7 @@ def read_entry_rows_by_hash(
     order_by_hash: bool = False,
 ) -> list[sqlite3.Row]:
     """Returns a list of multiple (not deleted) entry rows by hash."""
+    # TODO: add auth
     if not entry_hashes:
         return []
 
@@ -931,11 +942,13 @@ def read_entry_rows_by_hash(
         cursor.execute(
             f"""
             SELECT * FROM entries
-            WHERE hash IN ({",".join("?" for entry_uuid in entry_hashes)})
+            WHERE (( hash IN ({",".join("?" for entry_uuid in entry_hashes)}) ) 
+                OR ( SUBSTR(hash,1,16) IN ({",".join("?" for entry_uuid in entry_hashes)}) ) 
+                OR ( SUBSTR(hash,17,16) IN ({",".join("?" for entry_uuid in entry_hashes)}) ))
             ORDER BY {"hash DESC" if order_by_hash else "timestamp DESC, hash DESC"}
             LIMIT ?
             """,
-            (*entry_hashes, limit),
+            (*entry_hashes, *entry_hashes, *entry_hashes, limit),
         )
     else:
         cursor.execute(
@@ -943,7 +956,9 @@ def read_entry_rows_by_hash(
             SELECT entries.*
             FROM edit_log
             JOIN entries ON entries.hash = edit_log.entry_hash
-            WHERE edit_log.entry_hash IN ({",".join("?" for entry_uuid in entry_hashes)})
+            WHERE (( edit_log.entry_hash IN ({",".join("?" for entry_uuid in entry_hashes)}) ) 
+                OR ( SUBSTR(edit_log.entry_hash,1,16) IN ({",".join("?" for entry_uuid in entry_hashes)}) ) 
+                OR ( SUBSTR(edit_log.entry_hash,17,16) IN ({",".join("?" for entry_uuid in entry_hashes)}) ))
                 AND edit_log.is_deletion = 0
                 AND (edit_log.timestamp, edit_log.entry_hash) = (
                     SELECT latest.timestamp, latest.entry_hash
@@ -955,20 +970,52 @@ def read_entry_rows_by_hash(
             ORDER BY {"entries.hash DESC" if order_by_hash else "entries.timestamp DESC, entries.hash DESC"}
             LIMIT ?
             """,
-            (*entry_hashes, limit),
+            (*entry_hashes, *entry_hashes, *entry_hashes, limit),
         )
 
     return cursor.fetchall()
+
+
+def read_entries_by_ids(
+    cursor: sqlite3.Cursor,
+    entry_ids: typing.Iterable[uuid.UUID | str | bytes],
+    limit: int = 500,
+    include_deleted: bool = False,
+) -> dict[str, dict | list | str | float | int | bool | bytes | None]:
+    """Returns a (not deleted) entry by alias or None."""
+    # TODO: add auth
+    entry_ids = resolve_entry_aliases(cursor, entry_ids, limit)
+    entry_uuids = [id for id in set(entry_ids.values()) if len(id) == 16]
+    entry_hashes = [id for id in set(entry_ids.values()) if len(id) == 32 or len(id) == 16]
+    entries = {
+        bytes(row["uuid"]): parse_entry_row(row)
+        for row in read_entry_rows_by_uuid(
+            cursor,
+            entry_uuids,
+            limit,
+            include_deleted,
+        )
+    } | {
+        bytes(row["hash"]): parse_entry_row(row)
+        for row in read_entry_rows_by_hash(
+            cursor,
+            entry_hashes,
+            limit,
+            include_deleted,
+        )
+    }
+    return {alias: entries[entry_id] for alias, entry_id in entry_ids}
 
 
 def read_all_entries(
     cursor: sqlite3.Cursor,
     limit: int = 500,
     include_deleted: bool = False,
-) -> dict[str, dict]:
+) -> dict[str, dict | list | str | float | int | bool | bytes | None]:
     """Returns a dict of multiple (not deleted) entries by hashes."""
+    # TODO: add auth
     return {
-        bytes(row["hash"]).hex(): convert_entry_row_to_dict(row)
+        bytes(row["hash"]).hex(): parse_entry_row(row)
         for row in read_all_entry_rows(cursor, limit, include_deleted)
     }
 
@@ -980,6 +1027,7 @@ def read_all_entry_rows(
     order_by_hash: bool = False,
 ) -> list[sqlite3.Row]:
     """Returns a list of multiple (not deleted) entry rows by hash."""
+    # TODO: add auth
     if include_deleted or (
         "quasilattice" in quasilattice.config
         and "archive_mode" in quasilattice.config["quasilattice"]
@@ -1021,10 +1069,11 @@ def read_entry_versions(
     entry_uuid: bytes,
     limit: int = 500,
     include_deleted: bool = False,
-) -> dict[str, dict]:
+) -> dict[str, dict | list | str | float | int | bool | bytes | None]:
     """Returns a dict of all (not deleted) entry versions for a given uuid."""
+    # TODO: add auth
     return {
-        bytes(row["hash"]).hex(): convert_entry_row_to_dict(row)
+        bytes(row["hash"]).hex(): parse_entry_row(row)
         for row in read_entry_version_rows(cursor, entry_uuid, limit, include_deleted)
     }
 
@@ -1037,6 +1086,7 @@ def read_entry_version_rows(
     order_by_hash: bool = False,
 ) -> list[sqlite3.Row]:
     """Returns a list of all (not deleted) entry version rows."""
+    # TODO: add auth
     if include_deleted or (
         "quasilattice" in quasilattice.config
         and "archive_mode" in quasilattice.config["quasilattice"]
@@ -1076,6 +1126,7 @@ def read_entry_version_rows(
 
 
 def read_entry_uuids(cursor: sqlite3.Cursor, limit: int = 500) -> list[bytes]:
+    # TODO: add auth
     cursor.execute(
         """
             SELECT DISTINCT uuid FROM entries
@@ -1089,6 +1140,7 @@ def read_entry_uuids(cursor: sqlite3.Cursor, limit: int = 500) -> list[bytes]:
 
 
 def read_entry_hashes(cursor: sqlite3.Cursor, limit: int = 500) -> list[bytes]:
+    # TODO: add auth
     cursor.execute(
         """
             SELECT DISTINCT hash FROM entries
@@ -1103,6 +1155,7 @@ def read_entry_hashes(cursor: sqlite3.Cursor, limit: int = 500) -> list[bytes]:
 
 def read_entry_hash(cursor: sqlite3.Cursor, entry_uuid: bytes) -> bytes | None:
     """Returns the hash of the most recent (not deleted) version of an entry or None."""
+    # TODO: add auth
     row = read_entry_row_by_uuid(cursor, entry_uuid)
     return row["hash"] if row is not None else None
 
@@ -1115,6 +1168,7 @@ def read_entry_version_hashes(
     order_by_hash: bool = False,
 ) -> list[bytes]:
     """Returns a list of hashes of all (not deleted) entry versions."""
+    # TODO: add auth
     return [
         row["hash"]
         for row in read_entry_version_rows(
@@ -1129,6 +1183,7 @@ def read_entry_hashes_after_time(
     limit: int = 500,
     include_deleted: bool = False,
 ) -> list[bytes]:
+    # TODO: add auth
     if include_deleted:
         cursor.execute(
             """
@@ -1186,6 +1241,7 @@ def read_entry_rows_after_time(
     limit: int = 500,
     include_deleted: bool = False,
 ) -> list[sqlite3.Row]:
+    # TODO: add auth
     entry_hashes = read_entry_hashes_after_time(
         cursor, after_timestamp, limit, include_deleted
     )
@@ -1197,7 +1253,8 @@ def read_entries_after_time(
     after_timestamp: float,
     limit: int = 500,
     include_deleted: bool = False,
-) -> dict[str, dict]:
+) -> dict[str, dict | list | str | float | int | bool | bytes | None]:
+    # TODO: add auth
     entry_hashes = read_entry_hashes_after_time(
         cursor, after_timestamp, limit, include_deleted
     )
@@ -1210,6 +1267,7 @@ def read_entry_hashes_before_time(
     limit: int = 500,
     include_deleted: bool = False,
 ) -> list[bytes]:
+    # TODO: add auth
     if include_deleted:
         cursor.execute(
             """
@@ -1267,6 +1325,7 @@ def read_entry_rows_before_time(
     limit: int = 500,
     include_deleted: bool = False,
 ) -> list[sqlite3.Row]:
+    # TODO: add auth
     entry_hashes = read_entry_hashes_before_time(
         cursor, before_timestamp, limit, include_deleted
     )
@@ -1278,7 +1337,8 @@ def read_entries_before_time(
     before_timestamp: float,
     limit: int = 500,
     include_deleted: bool = False,
-) -> dict[str, dict]:
+) -> dict[str, dict | list | str | float | int | bool | bytes | None]:
+    # TODO: add auth
     entry_hashes = read_entry_hashes_before_time(
         cursor, before_timestamp, limit, include_deleted
     )
@@ -1291,6 +1351,7 @@ def read_entry_hashes_after_hash(
     limit: int = 500,
     include_deleted: bool = False,
 ) -> list[bytes]:
+    # TODO: add auth
     if include_deleted:
         cursor.execute(
             """
@@ -1348,6 +1409,7 @@ def read_entry_rows_after_hash(
     limit: int = 500,
     include_deleted: bool = False,
 ) -> list[sqlite3.Row]:
+    # TODO: add auth
     entry_hashes = read_entry_hashes_after_hash(
         cursor, after_hash, limit, include_deleted
     )
@@ -1359,7 +1421,8 @@ def read_entries_after_hash(
     after_hash: bytes,
     limit: int = 500,
     include_deleted: bool = False,
-) -> dict[str, dict]:
+) -> dict[str, dict | list | str | float | int | bool | bytes | None]:
+    # TODO: add auth
     entry_hashes = read_entry_hashes_after_hash(
         cursor, after_hash, limit, include_deleted
     )
@@ -1372,6 +1435,7 @@ def read_entry_hashes_before_hash(
     limit: int = 500,
     include_deleted: bool = False,
 ) -> list[bytes]:
+    # TODO: add auth
     if include_deleted:
         cursor.execute(
             """
@@ -1429,6 +1493,7 @@ def read_entry_rows_before_hash(
     limit: int = 500,
     include_deleted: bool = False,
 ) -> list[sqlite3.Row]:
+    # TODO: add auth
     entry_hashes = read_entry_hashes_before_hash(
         cursor, before_hash, limit, include_deleted
     )
@@ -1440,7 +1505,8 @@ def read_entries_before_hash(
     before_hash: bytes,
     limit: int = 500,
     include_deleted: bool = False,
-) -> dict[str, dict]:
+) -> dict[str, dict | list | str | float | int | bool | bytes | None]:
+    # TODO: add auth
     entry_hashes = read_entry_hashes_before_hash(
         cursor, before_hash, limit, include_deleted
     )
@@ -1452,6 +1518,7 @@ def entry_exists(
     entry_id: uuid.UUID | str | bytes,
     include_deleted: bool = False,
 ) -> bool:
+    # TODO: add auth
     if isinstance(entry_id, uuid.UUID):
         entry_id = entry_id.bytes
     elif isinstance(entry_id, str):
@@ -1461,7 +1528,7 @@ def entry_exists(
         SELECT 1
         FROM edit_log
         JOIN entries ON entries.hash = edit_log.entry_hash
-        WHERE edit_log.entry_{"uuid" if len(entry_id) == 16 else "hash"} = ?
+        WHERE ((edit_log.entry_uuid = ? ) OR (edit_log.entry_hash = ?))
             AND edit_log.is_deletion = 0
       {
             '''AND edit_log.timestamp = (
@@ -1472,7 +1539,7 @@ def entry_exists(
             else ""
         }
         """,
-        (entry_id,),
+        (entry_id,entry_id),
     )
     return cursor.fetchone() is not None
 
@@ -1483,20 +1550,27 @@ def read_entries_by_filter(
     limit: int = 500,
     include_outdated: bool = False,
     include_deleted: bool = False,
-) -> dict[str, dict]:
+    require_read_access: bool = False,
+    user: str | None = None,
+    api_key_ids: list[str] | None = None,
+) -> dict[str, dict | list | str | float | int | bool | bytes | None]:
+    # TODO: add auth
     """Returns a list of all (not deleted and not outdated) entries that match the filter."""
     return {
         (
             bytes(row["hash"]).hex()
             if row["uuid"] is None or include_outdated
             else str(uuid.UUID(bytes=row["uuid"]))
-        ): convert_entry_row_to_dict(row)
+        ): parse_entry_row(row)
         for row in read_entry_rows_by_filter(
             cursor,
             filter,
             limit,
             include_outdated,
             include_deleted,
+            require_read_access,
+            user,
+            api_key_ids,
         )
     }
 
@@ -1506,16 +1580,21 @@ def read_entry_hashes_by_filter(
     filter: str,
     limit: int = 500,
     include_outdated: bool = False,
+    require_read_access: bool = False,
+    user: str | None = None,
+    api_key_ids: list[str] | None = None,
 ) -> list[sqlite3.Row]:
-    conditions = _parse_entry_filter(filter)
+    auth_filter, auth_parameters = _generate_auth_filter(
+        require_read_access, user, api_key_ids
+    )
+    parameters = []
     if include_outdated:
-        sql_command = (
-            "SELECT DISTINCT tree.entry_hash FROM metadata_tree AS tree WHERE 1=1 "
-        )
+        sql_command = f"SELECT DISTINCT tree.entry_hash FROM metadata_tree AS tree WHERE {auth_filter} 1=1 "
+        parameters.extend(auth_parameters)
     else:
-        sql_command = """
+        sql_command = f"""
         WITH hashes AS (
-            SELECT DISTINCT entry_hash FROM metadata_tree
+            SELECT DISTINCT entry_hash FROM metadata_tree WHERE {auth_filter} 1=1
         ),
         edit AS (
             SELECT
@@ -1523,18 +1602,25 @@ def read_entry_hashes_by_filter(
                 (
                     SELECT entry_uuid
                     FROM edit_log
-                    WHERE entry_hash = hashes.entry_hash
+                    WHERE {auth_filter} entry_hash = hashes.entry_hash
                     LIMIT 1
                 ) AS entry_uuid 
             FROM hashes
         )
         SELECT tree.entry_hash FROM hashes AS tree 
         JOIN edit ON edit.entry_hash = tree.entry_hash 
-        WHERE 1=1 
+        WHERE {auth_filter} 1=1
         """
-    parameters = []
+        parameters.extend(auth_parameters)
+        parameters.extend(auth_parameters)
+        parameters.extend(auth_parameters)
+    conditions = _parse_entry_filter(filter)
     for path, op, value in conditions:
-        sql_command += "AND EXISTS ( SELECT 1 FROM metadata_tree WHERE entry_hash = tree.entry_hash AND key = ? "
+        sql_command += f"""
+            AND EXISTS ( SELECT 1 FROM metadata_tree WHERE
+            {auth_filter}
+            entry_hash = tree.entry_hash AND key = ? """
+        parameters.extend(auth_parameters)
         parameters.append(path[-1])
         if op != "exists":
             sql_command += "AND json_extract(value, '$')"
@@ -1555,18 +1641,19 @@ def read_entry_hashes_by_filter(
         sql_command += ") "
         # TODO: account for len(path) > 1
     if not include_outdated:
-        sql_command += """
+        sql_command += f"""
             AND (
                 edit.entry_uuid IS NULL 
                 OR tree.entry_hash = ( 
                     SELECT entry_hash FROM edit_log 
-                    WHERE entry_uuid = edit.entry_uuid
+                    WHERE {auth_filter} entry_uuid = edit.entry_uuid
                       AND is_deletion = 0
                     ORDER BY timestamp DESC
                     LIMIT 1 
                 )
             )
             """
+    parameters.extend(auth_parameters)
     sql_command += "LIMIT ?"
     parameters.append(limit)
     logger.debug("Constructed filter SQL statement: " + sql_command)
@@ -1583,11 +1670,23 @@ def read_entry_rows_by_filter(
     include_outdated: bool = False,
     include_deleted: bool = False,
     order_by_hash: bool = False,
+    require_read_access: bool = False,
+    user: str | None = None,
+    api_key_ids: list[str] | None = None,
 ) -> list[sqlite3.Row]:
     """Returns a list of all (not deleted and not outdated) entry rows that match the filter. Filters are written as a comma separated list with the format: property.path__op=value,"""
-    entry_hashes = read_entry_hashes_by_filter(cursor, filter, limit, include_outdated)
+    entry_hashes = read_entry_hashes_by_filter(
+        cursor, filter, limit, include_outdated, require_read_access, user, api_key_ids
+    )
     return read_entry_rows_by_hash(
-        cursor, entry_hashes, limit, include_deleted, order_by_hash
+        cursor,
+        entry_hashes,
+        limit,
+        include_deleted,
+        order_by_hash,
+        require_read_access,
+        user,
+        api_key_ids,
     )
 
 
@@ -1631,17 +1730,38 @@ def _parse_entry_filter(filter: str) -> list[tuple[list[str], str, typing.Any]]:
     return conditions
 
 
-def write_entry_dict(
+def _generate_auth_filter(
+    require_read_access: bool, user: str | None = None, api_key_ids: list[str] | None = None
+):
+    auth_filter = ""
+    auth_parameters = []
+    if require_read_access:
+        auth_filter_parts = []
+        if user is not None:
+            auth_filter_parts.append("read_access LIKE ?")
+            auth_parameters.append(user)
+        if api_key_ids is not None:
+            for api_key in api_key_ids:
+                auth_filter_parts.append("read_access LIKE ?")
+                auth_parameters.append(api_key_ids)
+        if len(auth_filter_parts) > 0:
+            auth_filter = "(" + " OR ".join(auth_filter_parts) + ") AND"
+        else:
+            auth_filter = "read_access = '[]' AND"
+    return auth_filter, auth_parameters
+
+
+def write_entry(
     cursor: sqlite3.Cursor,
-    entry_dict: dict,
+    entry: typing.Mapping | typing.Sequence | str | float | bool | bytes,
     edited_by: str,
     api_key_id: str | None = None,
 ) -> bytes:
-    entry_uuid = _get_column_property(entry_dict, "uuid")
-    new_timestamp = _get_column_property(entry_dict, "timestamp")
-    entry_tuple = convert_entry_dict_to_tuple(entry_dict)
+    entry_tuple = convert_entry_to_tuple(cursor, entry, edited_by, api_key_id)
     entry_hash = entry_tuple[0]
-
+    entry_uuid = entry_tuple[1]
+    entry_timestamp = entry_tuple[2]
+    read_access_str = entry_tuple[5]
     if (
         entry_uuid is not None
         and "quasilattice" in quasilattice.config
@@ -1664,9 +1784,19 @@ def write_entry_dict(
                 (*entry_version_hashes, entry_hash),
             )
 
+    # write data to entry_file for large entries (>=10MB)
+    if entry_tuple[3] is not None and len(entry_tuple[3]) >= 10 * 1024 * 1024:
+        file_dir = file_dir_for_hash(entry_hash)
+        file_path = os.path.join(file_dir, entry_hash.hex() + ".file")
+        os.makedirs(file_dir, exist_ok=True)
+        if not os.isfile(file_path):
+            with open(file_path, "wb") as entry_file:
+                entry_file.write(entry_tuple[3])
+        entry_tuple[3] = None
+
     # write to entries
     cursor.execute(
-        "INSERT OR REPLACE INTO entries VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ",
+        "INSERT OR REPLACE INTO entries VALUES(?, ?, ?, ?, ?, ?) ",
         entry_tuple,
     )
 
@@ -1682,7 +1812,7 @@ def write_entry_dict(
     )
     edit_log_row = cursor.fetchone()
     if edit_log_row is None or edit_log_row["is_deletion"]:  # avoid duplicate edits
-        validated_timestamp = new_timestamp
+        validated_timestamp = entry_timestamp
         if (
             validated_timestamp is None
             or validated_timestamp + 1 > time.time()  # 1 second of leniency
@@ -1717,14 +1847,17 @@ def write_entry_dict(
                 "timestamp": validated_timestamp,
                 "edited_by": edited_by,
                 "api_key_id": api_key_id,
+                "read_access": read_access_str,
             },
         )
+        update_edit_log_read_accesses(cursor, entry_uuid, entry_hash, read_access_str)
 
     # write metadata
-    for key, value in entry_dict.items():
-        write_metadata_tree_rows_by_key_value(
-            cursor, entry_hash, new_timestamp, key, value
-        )
+    if isinstance(entry, typing.Mapping):
+        for key, value in entry.items():
+            write_metadata_tree_rows_by_key_value(
+                cursor, entry_hash, entry_timestamp, key, value
+            )
 
     if entry_uuid is not None:
         return entry_uuid
@@ -1793,6 +1926,8 @@ def undelete_entry_by_uuid(
     edited_by: str,
     api_key_id: str | None = None,
 ) -> bool:
+    # TODO: add auth
+    # TODO: account for new format
     cursor.execute(
         """
         SELECT * FROM edit_log 
@@ -1924,159 +2059,150 @@ def undelete_entry_by_hash(
     return True
 
 
-def convert_entry_row_to_dict(entry_row: sqlite3.Row) -> dict:
-    entry_dict = {}
-    if entry_row["uuid"] is not None:
-        entry_dict["uuid"] = str(uuid.UUID(bytes=entry_row["uuid"]))
-    if entry_row["timestamp"] is not None:
-        entry_dict["timestamp"] = entry_row["timestamp"]
-    if entry_row["edited_by"] is not None:
-        entry_dict["edited_by"] = entry_row["edited_by"]
-    if entry_row["is_file"] is not None:
-        entry_dict["is_file"] = bool(entry_row["is_file"] == 1)
-    if entry_row["file_hash"] is not None:
-        entry_dict["file_hash"] = bytes(entry_row["file_hash"]).hex()
-    if entry_row["file_name"] is not None:
-        entry_dict["file_name"] = entry_row["file_name"]
-    if entry_row["markup_language"] is not None:
-        entry_dict["markup_language"] = entry_row["markup_language"]
-    if entry_row["title"] is not None:
-        entry_dict["title"] = entry_row["title"]
-    if entry_row["content"] is not None:
-        entry_dict["content"] = entry_row["content"]
-
-    # extract metadata
-    if entry_row["metadata"] is not None:
-        metadata_json = entry_row["metadata"]
-    elif entry_row["metadata_zstd"] is not None:
+def parse_entry_row(
+    cursor: sqlite3.Cursor, entry_row: sqlite3.Row
+) -> dict | list | str | float | int | bool | bytes | None:
+    # extract data
+    if entry_row["data"] is not None:
+        raw_bytes = entry_row["data"]
+    elif entry_row["data_zstd"] is not None:
         decompressor = zstandard.ZstdDecompressor()
-        raw_bytes = decompressor.decompress(entry_row["metadata_zstd"])
-        metadata_json = raw_bytes.decode("utf-8")
+        raw_bytes = decompressor.decompress(entry_row["data_zstd"])
     else:
-        metadata_json = None
+        file_dir = file_dir_for_hash(entry_row["hash"])
+        file_path = os.path.join(file_dir, entry_row["hash"].hex() + ".file")
+        if os.path.isfile(file_path):
+            with open(file_path, "rb") as file:
+                raw_bytes = file.read()
+        else:
+            file_path = referenced_file(cursor, entry_row["hash"])
+            if os.path.isfile(file_path):
+                with open(file_path, "rb") as file:
+                    raw_bytes = file.read()
+            else:
+                return None
 
-    # parse metadata
-    if metadata_json is not None:
-        parsed_metadata = json.loads(metadata_json)
-        for key, value in parsed_metadata.items():
-            if key not in entry_dict:
-                entry_dict[key] = value
+    try:
+        return json.loads(raw_bytes)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        pass
 
-    return entry_dict
+    try:
+        return msgpack.unpackb(raw_bytes, raw=False)
+    except (
+        msgpack.exceptions.ExtraData,
+        msgpack.exceptions.UnpackException,
+        ValueError,
+    ):
+        pass
+
+    return raw_bytes
 
 
-def convert_entry_dict_to_tuple(entry_dict: dict) -> tuple:
-    # store metadata (and compress if it saves space)
-    metadata = {
-        key: value
-        for key, value in entry_dict.items()
-        if not is_entry_property_stored_in_columns(key, value)
-    }
-    canonical_metadata_bytes = rfc8785.dumps(metadata)
-    compressor = zstandard.ZstdCompressor()
-    compressed_metadata_bytes = compressor.compress(canonical_metadata_bytes)
-    if len(compressed_metadata_bytes) < len(canonical_metadata_bytes):
-        metadata_text = None
-        metadata_zstd = compressed_metadata_bytes
+def convert_entry_to_tuple(
+    cursor: sqlite3.Cursor,
+    entry: typing.Mapping | typing.Sequence | str | float | bool | bytes,
+    edited_by: str = "",
+    api_key_id: str | None = None,
+) -> tuple:
+    # convert to bytes
+    if isinstance(entry, bytes):
+        canonical_entry_bytes = entry
     else:
-        metadata_text = canonical_metadata_bytes.decode("utf-8")
-        metadata_zstd = None
+        try:
+            canonical_entry_bytes = rfc8785.dumps(entry)
+        except (TypeError, ValueError, RuntimeError, MemoryError, ArithmeticError):
+            try:
+                canonical_entry_bytes = msgpack.packb(entry)
+            except (
+                TypeError,
+                ValueError,
+                RuntimeError,
+                MemoryError,
+                ArithmeticError,
+            ) as e:
+                try:
+                    canonical_entry_bytes = bytes(entry)
+                except (TypeError, ValueError, OverflowError):
+                    raise e
+
+    try:
+        entry = json.loads(canonical_entry_bytes)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        pass
+
+    try:
+        entry = msgpack.unpackb(canonical_entry_bytes, raw=False)
+    except (
+        msgpack.exceptions.ExtraData,
+        msgpack.exceptions.UnpackException,
+        ValueError,
+    ):
+        pass
+
+    if isinstance(entry, typing.Mapping) and "uuid" in entry:
+        if isinstance(entry["uuid"], uuid.UUID):
+            entry_uuid = entry["uuid"].bytes
+        elif isinstance(entry["uuid"], bytes):
+            try:
+                entry_uuid = uuid.UUID(bytes=entry["uuid"]).bytes
+            except ValueError:
+                entry_uuid = None  # invalid uuid bytes
+        elif isinstance(entry["uuid"], str):
+            try:
+                entry_uuid = uuid.UUID(entry["uuid"]).bytes
+            except ValueError:
+                entry_uuid = None  # invalid uuid str
+        else:
+            entry_uuid = None
+
+    if isinstance(entry, typing.Mapping) and "timestamp" in entry:
+        if isinstance(entry["timestamp"], numbers.Real):
+            try:
+                timestamp = float(entry["timestamp"])
+            except (ValueError, OverflowError):
+                timestamp = None
+        elif isinstance(entry["timestamp"], (datetime.datetime, datetime.date)):
+            timestamp = entry["timestamp"].timestamp()
+        else:
+            timestamp = None
+
+    if len(canonical_entry_bytes) < 10 * 1024 * 1024:  # entry size is less than 10MB:
+        compressor = zstandard.ZstdCompressor()
+        compressed_metadata_bytes = compressor.compress(canonical_entry_bytes)
+        if len(compressed_metadata_bytes) < len(canonical_entry_bytes):
+            data = None
+            data_zstd = compressed_metadata_bytes
+        else:
+            data = canonical_entry_bytes
+            data_zstd = None
+    else:
+        data = canonical_entry_bytes
+        data_zstd = None
+
+    # calculate entry_hash
+    entry_hash = hashlib.sha256(canonical_entry_bytes).digest()
+
+    # read access data
+    if entry_uuid is not None:
+        read_accesses = read_read_accesses_by_uuid(
+            cursor, entry_uuid, edited_by, api_key_id
+        )
+    else:
+        read_accesses = read_read_accesses_by_hash(
+            cursor, entry_hash, edited_by, api_key_id
+        )
 
     # construct tuple
     entry_tuple = (
-        calculate_entry_hash_from_dict(entry_dict),
-        _get_column_property(entry_dict, "uuid"),
-        _get_column_property(entry_dict, "timestamp"),
-        _get_column_property(entry_dict, "edited_by"),
-        _get_column_property(entry_dict, "is_file"),
-        _get_column_property(entry_dict, "file_hash"),
-        _get_column_property(entry_dict, "file_name"),
-        _get_column_property(entry_dict, "markup_language"),
-        _get_column_property(entry_dict, "title"),
-        _get_column_property(entry_dict, "content"),
-        metadata_text,
-        metadata_zstd,
+        entry_hash,
+        entry_uuid,
+        timestamp,
+        data,
+        data_zstd,
+        rfc8785.dumps(read_accesses).decode("utf-8"),
     )
     return entry_tuple
-
-
-def is_entry_property_stored_in_columns(key: str, value) -> bool:
-    if key in ENTRY_COLUMNS and isinstance(value, ENTRY_COLUMNS[key]):
-        return True
-    if value is None:
-        return False
-    if key == "timestamp" and isinstance(value, int):
-        return True
-    if key == "uuid":
-        if isinstance(value, bytes):
-            try:
-                uuid.UUID(bytes=value)
-                return True  # uuid bytes are valid
-            except (TypeError, ValueError):
-                return False
-        else:
-            try:
-                uuid.UUID(value)
-                return True  # uuid is valid
-            except (TypeError, ValueError):
-                return False
-    if key == "file_hash":
-        try:
-            bytes.fromhex(value)
-            return True
-        except (TypeError, ValueError):
-            return False
-    return False
-
-
-def normalize_entry_property_stored_in_columns(key: str, value):
-    if key == "uuid":
-        if isinstance(value, uuid.UUID):
-            value = str(value)
-        elif isinstance(value, bytes):
-            value = str(uuid.UUID(bytes=value))
-        else:
-            value = str(uuid.UUID(value))
-    elif key == "file_hash":
-        if isinstance(value, bytes):
-            value = value.hex()
-        try:
-            value = bytes.fromhex(value).hex()
-        except (TypeError, ValueError):
-            pass
-    else:
-        value = ENTRY_COLUMNS[key](value)
-    return value
-
-
-def calculate_canonical_entry_bytes_from_dict(entry_dict: dict) -> bytes:
-    hashable_dict = {
-        key: normalize_entry_property_stored_in_columns(key, value)
-        if is_entry_property_stored_in_columns(key, value)
-        else value
-        for key, value in entry_dict.items()
-    }
-    return rfc8785.dumps(hashable_dict)
-
-
-def calculate_entry_hash_from_dict(entry_dict: dict) -> bytes:
-    hashable_bytes = calculate_canonical_entry_bytes_from_dict(entry_dict)
-    return hashlib.sha256(hashable_bytes).digest()
-
-
-def _get_column_property(entry_dict: dict, column_property: str):
-    if is_entry_property_stored_in_columns(
-        column_property, entry_dict.get(column_property)
-    ):
-        value = normalize_entry_property_stored_in_columns(
-            column_property, entry_dict.get(column_property)
-        )
-        if column_property == "uuid":  # convert to bytes for storage in database
-            value = uuid.UUID(value).bytes
-        if column_property == "file_hash":  # convert to bytes for storage in database
-            value = bytes.fromhex(value)
-        return value
-    return None
 
 
 # endregion
@@ -2147,9 +2273,22 @@ def write_edit_log(cursor: sqlite3.Cursor, edit_log: dict | sqlite3.Row | tuple)
     if isinstance(edit_log, dict):
         edit_log = convert_edit_log_to_tuple(edit_log)
     cursor.execute(
-        "INSERT OR REPLACE INTO edit_log VALUES(?, ?, ?, ?, ?, ?, ?) ",
+        "INSERT OR REPLACE INTO edit_log VALUES(?, ?, ?, ?, ?, ?, ?, ?) ",
         edit_log,
     )
+
+def update_edit_log_read_accesses(cursor: sqlite3.Cursor, entry_uuid: bytes | None, entry_hash: bytes, read_access_str: str):
+    if entry_uuid is not None:
+        cursor.execute(
+            "UPDATE edit_log SET read_access = ? WHERE entry_uuid = ?",
+            (read_access_str,entry_uuid),
+        )
+    else:
+        cursor.execute(
+            "UPDATE edit_log SET read_access = ? WHERE entry_hash = ?",
+            (read_access_str,entry_hash),
+        )
+
 
 
 def normalize_edit_log(edit_log: dict | sqlite3.Row | tuple) -> dict:
@@ -2189,6 +2328,7 @@ def calculate_edit_log_hash(edit_log: dict | sqlite3.Row) -> bytes:
 
 
 def convert_edit_log_to_tuple(edit_log: dict | sqlite3.Row) -> tuple:
+    read_access_str = edit_log["read_access"]
     edit_log = normalize_edit_log(edit_log)
     return (
         bytes.fromhex(edit_log["entry_hash"]),
@@ -2200,6 +2340,7 @@ def convert_edit_log_to_tuple(edit_log: dict | sqlite3.Row) -> tuple:
         edit_log["edited_by"],
         edit_log["api_key_id"],
         calculate_edit_log_hash(edit_log),
+        read_access_str
     )
 
 
@@ -2285,7 +2426,13 @@ def read_alias_row(cursor: sqlite3.Cursor, alias: str) -> sqlite3.Row | None:
     return cursor.fetchone()
 
 
-def resolve_entry_alias(cursor: sqlite3.Cursor, entry_alias: str) -> bytes:
+def resolve_entry_alias(
+    cursor: sqlite3.Cursor, entry_alias: uuid.UUID | str | bytes
+) -> bytes:
+    if isinstance(entry_alias, uuid.UUID):
+        return entry_alias.bytes
+    if isinstance(entry_alias, bytes):
+        return entry_alias
     alias_row = read_alias_row(cursor, entry_alias)
     if alias_row is not None and alias_row["entry_uuid"] is not None:
         return bytes(alias_row["entry_uuid"])
@@ -2299,6 +2446,58 @@ def resolve_entry_alias(cursor: sqlite3.Cursor, entry_alias: str) -> bytes:
         except (TypeError, ValueError):
             return b""
     return b""
+
+
+def resolve_entry_aliases(
+    cursor: sqlite3.Cursor,
+    entry_ids: typing.Iterable[uuid.UUID | str | bytes],
+    limit: int = 500,
+) -> dict[str, bytes]:
+    resolved_entry_ids = {}
+    entry_aliases: list[str] = []
+    for entry_id in entry_ids:
+        if isinstance(entry_id, str):
+            entry_aliases.append(
+                entry_id
+                if quasilattice.config["quasilattice"]["case_sensitive_aliases"]
+                else entry_id.lower()
+            )
+        else:
+            if isinstance(entry_id, uuid.UUID):
+                resolved_entry_ids[str(entry_id)] = entry_id.bytes
+            elif len(entry_id) == 16 or len(entry_id) == 32:
+                resolved_entry_ids[entry_id.hex()] = entry_id
+    if len(entry_aliases) > 0:
+        alias_rows = quasilattice.database.read_alias_rows_by_alias(
+            cursor, entry_aliases, limit
+        )
+    else:
+        alias_rows = []
+
+    found_aliases = []
+    for alias_row in alias_rows:
+        if alias_row["entry_uuid"] is not None:
+            resolved_entry_ids[alias_row["alias"]] = alias_row["entry_uuid"]
+        elif alias_row["entry_hash"] is not None:
+            resolved_entry_ids[alias_row["alias"]] = alias_row["entry_hash"]
+        found_aliases.append(
+            alias_row["alias"]
+            if quasilattice.config["quasilattice"]["case_sensitive_aliases"]
+            else alias_row["alias"].lower()
+        )
+
+    for entry_alias in entry_aliases:  # process remaining aliases
+        if entry_alias not in found_aliases:
+            try:
+                entry_alias_hex = "".join(
+                    c for c in entry_alias if c in "0123456789abcdefABCDEF"
+                )
+                entry_alias_bytes = bytes.fromhex(entry_alias_hex)
+                if len(entry_alias_bytes) == 16 or len(entry_alias_bytes) == 32:
+                    resolved_entry_ids[entry_alias] = entry_alias_bytes
+            except (TypeError, ValueError):
+                pass
+    return resolved_entry_ids
 
 
 def read_alias_rows_by_alias(
@@ -2846,7 +3045,12 @@ def _delete_outdated_aliases_if_not_in_archive_mode(cursor: sqlite3.Cursor):
 
 
 # region read_access
-def read_read_accesses_by_uuid(cursor: sqlite3.Cursor, entry_uuid: bytes) -> list[str]:
+def read_read_accesses_by_uuid(
+    cursor: sqlite3.Cursor,
+    entry_uuid: bytes,
+    default_edited_by: str = "",
+    default_api_key_id: str | None = None,
+) -> list[str]:
     read_access_rows = read_read_access_rows_by_uuid(cursor, entry_uuid)
     if len(read_access_rows) == 0:
         # default access
@@ -2861,7 +3065,9 @@ def read_read_accesses_by_uuid(cursor: sqlite3.Cursor, entry_uuid: bytes) -> lis
         )
         edit_log_data = cursor.fetchone()
         if edit_log_data is None:
-            return []
+            if default_api_key_id is None:
+                return [default_edited_by]
+            return [default_edited_by, default_api_key_id]
         else:
             if edit_log_data["api_key_id"] is not None:
                 return [edit_log_data["edited_by"], edit_log_data["api_key_id"]]
@@ -2888,7 +3094,31 @@ def read_read_access_rows_by_uuid(
     return cursor.fetchall()
 
 
-def read_read_accesses_by_hash(cursor: sqlite3.Cursor, entry_hash: bytes) -> list[str]:
+def read_read_access_rows_by_uuids(
+    cursor: sqlite3.Cursor, entry_uuids: list[bytes], limit: int = 500
+) -> list[sqlite3.Row]:
+    """Returns a list of current read_access rows for multiple entries by uuids."""
+    cursor.execute(
+        f"""
+            SELECT * FROM read_access AS read_access1
+            WHERE read_access1.entry_uuid IN ({",".join("?" for entry_uuid in entry_uuids)})
+              AND read_access1.timestamp = (
+                SELECT MAX(timestamp) FROM read_access WHERE entry_uuid = read_access1.entry_uuid
+              )
+            ORDER BY entry_uuid ASC, timestamp DESC
+            LIMIT ?
+            """,
+        (*entry_uuids, limit),
+    )
+    return cursor.fetchall()
+
+
+def read_read_accesses_by_hash(
+    cursor: sqlite3.Cursor,
+    entry_hash: bytes,
+    default_edited_by: str = "",
+    default_api_key_id: str | None = None,
+) -> list[str]:
     read_access_rows = read_read_access_rows_by_hash(cursor, entry_hash)
     if len(read_access_rows) == 0:
         # default access
@@ -2932,6 +3162,88 @@ def read_read_access_rows_by_hash(
         (entry_hash, entry_hash),
     )
     return cursor.fetchall()
+
+
+def read_read_access_rows_by_hashes(
+    cursor: sqlite3.Cursor, entry_hashes: list[bytes], limit: int = 500
+) -> list[sqlite3.Row]:
+    """Returns a list of current read_access rows for multiple entries by uuids."""
+    cursor.execute(
+        f"""
+            SELECT * FROM read_access AS read_access1
+            WHERE read_access1.entry_hash IN ({",".join("?" for entry_hash in entry_hashes)})
+              AND read_access1.timestamp = (
+                SELECT MAX(timestamp) FROM read_access WHERE entry_hash = read_access1.entry_hash
+              )
+            ORDER BY entry_uuid ASC, timestamp DESC
+            LIMIT ?
+            """,
+        (*entry_hashes, limit),
+    )
+    return cursor.fetchall()
+
+
+def read_read_accesses_by_ids(
+    cursor: sqlite3.Cursor,
+    entry_ids: typing.Iterable[uuid.UUID | str | bytes],
+    limit: int = 500,
+    default_edited_by: str = "",
+    default_api_key_id: str | None = None,
+) -> dict[str, list]:
+    entry_ids = resolve_entry_aliases(cursor, entry_ids, limit)
+    entry_uuids = [id for id in set(entry_ids.values()) if len(id) == 16]
+    entry_hashes = [id for id in set(entry_ids.values()) if len(id) == 32]
+    read_accesses = {}
+    read_access_uuid_rows = read_read_access_rows_by_uuids(cursor, entry_uuids, limit)
+    read_access_hash_rows = read_read_access_rows_by_hashes(cursor, entry_hashes, limit)
+    missing_entry_uuids = set()
+    missing_entry_hashes = set()
+
+    for entry_uuid in entry_uuids:
+        rows = [row for row in read_access_uuid_rows if row["entry_uuid"] == entry_uuid]
+        if not rows:
+            missing_entry_uuids.add(entry_uuid)
+        elif len(rows) == 1 and rows[0]["read_access"] is None:
+            read_accesses[entry_uuid] = []
+        else:
+            read_accesses[entry_uuid] = [row["read_access"] for row in rows]
+
+    if len(missing_entry_uuids) > 0:
+        # default access
+        cursor.execute(
+            f"""
+            SELECT * FROM edit_log AS edit_log1
+            WHERE edit_log1.entry_uuid IN ({",".join("?" for entry_uuid in missing_entry_uuids)})
+              AND edit_log1.timestamp = (
+                SELECT MAX(timestamp) FROM edit_log WHERE entry_uuid = edit_log1.entry_uuid
+              )
+            ORDER BY entry_uuid ASC, timestamp ASC, is_deletion ASC 
+            LIMIT ?
+            """,
+            (*entry_hashes, limit),
+        )
+        edit_log_rows = cursor.fetchall()
+        for edit_log_row in edit_log_rows:
+            if edit_log_row["api_key_idu"] is not None:
+                read_accesses[edit_log_row["entry_uuid"]] = [
+                    edit_log_row["edited_by"],
+                    edit_log_row["api_key_id"],
+                ]
+            else:
+                read_accesses[edit_log_row["entry_uuid"]] = [edit_log_row["edited_by"]]
+        for missing_entry_uuid in missing_entry_uuids:
+            # TODO: check for truncated hashes
+            if missing_entry_uuid not in read_accesses:
+                if default_api_key_id is None:
+                    read_accesses[missing_entry_uuid] = [default_edited_by]
+                else:
+                    read_accesses[missing_entry_uuid] = [
+                        default_edited_by,
+                        default_api_key_id,
+                    ]
+    # TODO: process hashes
+
+    return read_accesses
 
 
 def read_read_access_rows_after_time(
@@ -2994,7 +3306,7 @@ def read_read_access_rows_before_hash(
     return cursor.fetchall()
 
 
-def write_read_access_row(
+def _write_read_access_row(
     cursor: sqlite3.Cursor, read_access_data: dict | sqlite3.Row | tuple
 ):
     if isinstance(read_access_data, dict):
@@ -3016,7 +3328,7 @@ def set_read_accesses_by_uuid(
     existing_read_accesses = [row["read_access"] for row in existing_read_access_rows]
     current_time = time.time()
     if len(read_accesses) == 0:
-        write_read_access_row(
+        _write_read_access_row(
             cursor,
             {
                 "entry_hash": None,
@@ -3028,7 +3340,7 @@ def set_read_accesses_by_uuid(
             },
         )
     for read_access in read_accesses:
-        write_read_access_row(
+        _write_read_access_row(
             cursor,
             {
                 "entry_hash": None,
@@ -3116,7 +3428,7 @@ def set_read_accesses_by_hash(
             )
     current_time = time.time()
     if len(read_accesses) == 0:
-        write_read_access_row(
+        _write_read_access_row(
             cursor,
             {
                 "entry_hash": entry_hash,
@@ -3128,7 +3440,7 @@ def set_read_accesses_by_hash(
             },
         )
     for read_access in read_accesses:
-        write_read_access_row(
+        _write_read_access_row(
             cursor,
             {
                 "entry_hash": entry_hash,
@@ -3371,6 +3683,25 @@ def read_write_access_rows_by_uuid(
     return cursor.fetchall()
 
 
+def read_write_access_rows_by_uuids(
+    cursor: sqlite3.Cursor, entry_uuids: list[bytes], limit: int = 500
+) -> list[sqlite3.Row]:
+    """Returns a list of current write_access rows for multiple entries by uuids."""
+    cursor.execute(
+        f"""
+            SELECT * FROM write_access AS write_access1
+            WHERE write_access1.entry_uuid IN ({",".join("?" for entry_uuid in entry_uuids)})
+              AND write_access1.timestamp = (
+                SELECT MAX(timestamp) FROM write_access WHERE entry_uuid = write_access1.entry_uuid
+              )
+            ORDER BY entry_uuid ASC, timestamp DESC
+            LIMIT ?
+            """,
+        (*entry_uuids, limit),
+    )
+    return cursor.fetchall()
+
+
 def read_write_accesses_by_hash(cursor: sqlite3.Cursor, entry_hash: bytes) -> list[str]:
     write_access_rows = read_write_access_rows_by_hash(cursor, entry_hash)
     if len(write_access_rows) == 0:
@@ -3415,6 +3746,43 @@ def read_write_access_rows_by_hash(
         (entry_hash, entry_hash),
     )
     return cursor.fetchall()
+
+
+def read_write_access_rows_by_hashes(
+    cursor: sqlite3.Cursor, entry_hashes: list[bytes], limit: int = 500
+) -> list[sqlite3.Row]:
+    """Returns a list of current write_access rows for multiple entries by uuids."""
+    cursor.execute(
+        f"""
+            SELECT * FROM write_access AS write_access1
+            WHERE write_access1.entry_hash IN ({",".join("?" for entry_hash in entry_hashes)})
+              AND write_access1.timestamp = (
+                SELECT MAX(timestamp) FROM write_access WHERE entry_hash = write_access1.entry_hash
+              )
+            ORDER BY entry_uuid ASC, timestamp DESC
+            LIMIT ?
+            """,
+        (*entry_hashes, limit),
+    )
+    return cursor.fetchall()
+
+
+def read_write_accesses_by_ids(
+    cursor: sqlite3.Cursor,
+    entry_ids: typing.Iterable[uuid.UUID | str | bytes],
+    limit: int = 500,
+) -> dict[str, list]:
+    entry_ids = resolve_entry_aliases(cursor, entry_ids, limit)
+    entry_uuids = [id for id in set(entry_ids.values()) if len(id) == 16]
+    entry_hashes = [id for id in set(entry_ids.values()) if len(id) == 32]
+    write_accesses = {}
+    write_access_uuid_rows = read_write_access_rows_by_uuids(cursor, entry_uuids, limit)
+    write_access_hash_rows = read_write_access_rows_by_hashes(
+        cursor, entry_hashes, limit
+    )
+    # TODO: Process rows and apply logic for default access and public access
+            # TODO: check for truncated hashes
+    return write_accesses
 
 
 def read_write_access_rows_after_time(
@@ -3477,7 +3845,7 @@ def read_write_access_rows_before_hash(
     return cursor.fetchall()
 
 
-def write_write_access_row(
+def _write_write_access_row(
     cursor: sqlite3.Cursor, write_access_data: dict | sqlite3.Row | tuple
 ):
     if isinstance(write_access_data, dict):
@@ -3501,7 +3869,7 @@ def set_write_accesses_by_uuid(
     ]
     current_time = time.time()
     if len(write_accesses) == 0:
-        write_write_access_row(
+        _write_write_access_row(
             cursor,
             {
                 "entry_hash": None,
@@ -3513,7 +3881,7 @@ def set_write_accesses_by_uuid(
             },
         )
     for write_access in write_accesses:
-        write_write_access_row(
+        _write_write_access_row(
             cursor,
             {
                 "entry_hash": None,
@@ -3603,7 +3971,7 @@ def set_write_accesses_by_hash(
             )
     current_time = time.time()
     if len(write_accesses) == 0:
-        write_write_access_row(
+        _write_write_access_row(
             cursor,
             {
                 "entry_hash": entry_hash,
@@ -3615,7 +3983,7 @@ def set_write_accesses_by_hash(
             },
         )
     for write_access in write_accesses:
-        write_write_access_row(
+        _write_write_access_row(
             cursor,
             {
                 "entry_hash": entry_hash,
@@ -3838,7 +4206,9 @@ def referenced_file(cursor: sqlite3.Cursor, file_hash: bytes) -> str | None:
     file_path = row["referenced_file_path"]
 
     if not os.path.isfile(file_path):
-        return None
+        file_path = os.path.abspath(file_path)
+        if not os.path.isfile(file_path):
+            return None
 
     if (
         int(os.path.getmtime(file_path)) != time_file_modified
@@ -3882,6 +4252,13 @@ def reference_file(
     )
 
     return True
+
+
+def file_dir_for_hash(file_hash: bytes) -> str:
+    """Returns the file directory to store a file with sha256 hash equal to file_hash."""
+    return os.path.join(
+        quasilattice.config["quasilattice"]["files_dir"], file_hash.hex()[0:3]
+    )
 
 
 # endregion

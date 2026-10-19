@@ -19,6 +19,7 @@ dependencies = [
     "PyJWT",
     "pypandoc",
     "rfc8785",
+    "msgpack",
     "zstandard",
     "pydantic",
     "markdown-it-py",
