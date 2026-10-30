@@ -8,12 +8,11 @@ import typing
 
 import markdown_it
 import nh3
-import pypandoc
 
 import quasilattice
 import quasilattice.database
 
-MARKDOWN_FLAVORS = ["commonmark", "pandoc", "gfm"]
+MARKDOWN_FLAVORS = ["commonmark", "gfm"]
 
 ALLOWED_HTML_TAGS = nh3.ALLOWED_TAGS | {
     "table",
@@ -138,13 +137,12 @@ def render_entry_to_html(cursor: sqlite3.Cursor, entry_dict) -> str:
 
     # TODO: add micron support (maybe use: https://github.com/JamesM92/micron2html)
 
-    # pandoc
-    try:
-        return pypandoc.convert_text(
-            entry_dict["content"], "html", format=entry_dict["markup_language"]
-        )
-    except (RuntimeError, OSError):
-        return html.escape(entry_dict["content"])
+    # TODO add pandoc support for trusted entries (there are security issues with running untrusted content through pandoc)
+    #    import pypandoc
+    #    return pypandoc.convert_text(
+    #        entry_dict["content"], "html", format=entry_dict["markup_language"]
+    #    )
+    return html.escape(entry_dict["content"])
 
 
 def render_entry_markdown_to_html(cursor: sqlite3.Cursor, entry_dict: dict):

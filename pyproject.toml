@@ -17,7 +17,6 @@ dependencies = [
     "nh3",
     "pwdlib",
     "PyJWT",
-    "pypandoc",
     "rfc8785",
     "msgpack",
     "zstandard",

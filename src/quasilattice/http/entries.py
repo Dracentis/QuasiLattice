@@ -48,7 +48,7 @@ def get_entry_raw(entry_alias: str | None = None, q: str | None = None):
         else:
             pass
             # TODO: check for entry_aliases pass as json in body
-        return entry_bytes
+        return b"" # TODO: IMPLEMNT
 
 
 @router.get("/api/entry/json")
