@@ -26,8 +26,8 @@ router = fastapi.APIRouter()
 templates = fastapi.templating.Jinja2Templates(directory=_TEMPLATE_DIR)
 
 
-def verify_password_hash(password: str, hashed_password: str) -> bool:
-    return password_hash.verify(password, hashed_password)
+def verify_password_hash(password: str, password_hash: str) -> bool:
+    return password_hash.verify(password, password_hash)
 
 
 def generate_password_hash(password: str) -> str:
@@ -38,8 +38,8 @@ def generate_api_key_hash(api_key: str) -> str:
     return hashlib.sha256(api_key.encode("utf-8")).hexdigest()
 
 
-def verify_api_key_hash(api_key: str, hashed_api_key: str) -> bool:
-    return secrets.compare_digest(generate_api_key_hash(api_key), hashed_api_key)
+def verify_api_key_hash(api_key: str, api_key_hash: str) -> bool:
+    return secrets.compare_digest(generate_api_key_hash(api_key), api_key_hash)
 
 
 # region login

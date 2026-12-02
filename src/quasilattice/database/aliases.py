@@ -25,6 +25,7 @@ def read_alias_rows_by_uuid(
     cursor: sqlite3.Cursor, entry_uuid: bytes
 ) -> list[sqlite3.Row]:
     """Returns a list of current alias rows for an entry by uuid."""
+    #TODO: Add auth
     cursor.execute(
         """
         SELECT * FROM aliases AS aliases1
@@ -39,6 +40,7 @@ def read_alias_rows_by_uuid(
 
 
 def read_aliases_by_hash(cursor: sqlite3.Cursor, entry_hash: bytes) -> list[str]:
+    #TODO: Add auth
     return [row["alias"] for row in read_alias_rows_by_hash(cursor, entry_hash)]
 
 
@@ -46,6 +48,7 @@ def read_alias_rows_by_hash(
     cursor: sqlite3.Cursor, entry_hash: bytes
 ) -> list[sqlite3.Row]:
     """Returns a list of current alias rows for an entry by hash."""
+    #TODO: Add auth
     cursor.execute(
         """
         SELECT * FROM aliases AS aliases1
@@ -61,6 +64,7 @@ def read_alias_rows_by_hash(
 
 def read_alias_row(cursor: sqlite3.Cursor, alias: str) -> sqlite3.Row | None:
     """Returns the most recent alias_row, or None if it doesn't exist."""
+    #TODO: Add auth
     case_sensitive = quasilattice.config["quasilattice"]["case_sensitive_aliases"]
     if case_sensitive:
         cursor.execute(
@@ -90,7 +94,7 @@ def resolve_entry_alias(
         return entry_alias.bytes
     if isinstance(entry_alias, bytes):
         return entry_alias
-    alias_row = read_alias_row(cursor, entry_alias)
+    alias_row = read_alias_row(cursor, entry_alias) # TODO: Add auth
     if alias_row is not None and alias_row["entry_uuid"] is not None:
         return bytes(alias_row["entry_uuid"])
     elif alias_row is not None and alias_row["entry_hash"] is not None:
@@ -125,9 +129,9 @@ def resolve_entry_aliases(
             elif len(entry_id) == 16 or len(entry_id) == 32:
                 resolved_entry_ids[entry_id.hex()] = entry_id
     if len(entry_aliases) > 0:
-        alias_rows = quasilattice.database.read_alias_rows_by_alias(
+        alias_rows = read_alias_rows_by_alias(
             cursor, entry_aliases, limit
-        )
+        ) # TODO: Add auth
     else:
         alias_rows = []
 
@@ -164,6 +168,7 @@ def read_alias_rows_by_alias(
     order_by_hash: bool = False,
 ) -> list[sqlite3.Row]:
     """Returns a list of the most up to date rows of aliases."""
+    # TODO: Add auth
     case_sensitive = quasilattice.config["quasilattice"]["case_sensitive_aliases"]
     if case_sensitive:
         cursor.execute(
@@ -198,6 +203,7 @@ def read_alias_rows_after_time(
     cursor: sqlite3.Cursor, after_time: float, limit: int = 500
 ) -> list[sqlite3.Row]:
     """Returns a list of alias rows after after_time."""
+    # TODO: Add auth
     cursor.execute(
         """
             SELECT * FROM aliases
@@ -213,6 +219,7 @@ def read_aliases_before_time(
     cursor: sqlite3.Cursor, before_time: float, limit: int = 500
 ) -> list[str]:
     """Returns a list of current alises that were most recently edited before before_time"""
+    # TODO: Add auth
     case_sensitive = quasilattice.config["quasilattice"]["case_sensitive_aliases"]
     if case_sensitive:
         cursor.execute(
@@ -254,6 +261,7 @@ def read_alias_rows_before_time(
     cursor: sqlite3.Cursor, before_time: float, limit: int = 500
 ) -> list[sqlite3.Row]:
     """Returns a list of alias rows before before_time."""
+    # TODO: Add auth
     cursor.execute(
         """
             SELECT * FROM aliases
@@ -269,6 +277,7 @@ def read_alias_rows_after_hash(
     cursor: sqlite3.Cursor, after_hash: bytes, limit: int = 500
 ) -> list[sqlite3.Row]:
     """Returns a list of alias rows after after_hash."""
+    # TODO: Add auth
     cursor.execute(
         """
             SELECT * FROM aliases
@@ -284,6 +293,7 @@ def read_alias_rows_before_hash(
     cursor: sqlite3.Cursor, before_hash: bytes, limit: int = 500
 ) -> list[sqlite3.Row]:
     """Returns a list of alias rows before before_hash."""
+    # TODO: Add auth
     cursor.execute(
         """
             SELECT * FROM aliases
@@ -296,6 +306,7 @@ def read_alias_rows_before_hash(
 
 
 def write_alias_row(cursor: sqlite3.Cursor, alias_data: dict | sqlite3.Row | tuple):
+    # TODO: Add auth
     if isinstance(alias_data, dict):
         alias_data = convert_alias_to_tuple(alias_data)
     cursor.execute(
@@ -310,6 +321,7 @@ def set_aliases_by_uuid(
     edited_by: str,
     api_key_id: str | None = None,
 ):
+    # TODO: Add auth
     existing_aliases = read_aliases_by_uuid(cursor, entry_uuid)
     for existing_alias in existing_aliases:
         if existing_alias not in aliases:  # should remove existing_alias
@@ -357,6 +369,7 @@ def add_alias_by_uuid(
     edited_by: str,
     api_key_id: str | None = None,
 ):
+    # TODO: Add auth
     existing_aliases = read_aliases_by_uuid(cursor, entry_uuid)
     if alias not in existing_aliases:  # should add alias
         write_alias_row(
@@ -380,6 +393,7 @@ def remove_alias_by_uuid(
     edited_by: str,
     api_key_id: str | None = None,
 ):
+    # TODO: Add auth
     existing_aliases = read_aliases_by_uuid(cursor, entry_uuid)
     if alias in existing_aliases:  # should remove alias
         if (
@@ -410,6 +424,7 @@ def set_aliases_by_hash(
     edited_by: str,
     api_key_id: str | None = None,
 ):
+    # TODO: Add auth
     existing_aliases = read_aliases_by_hash(cursor, entry_hash)
     for existing_alias in existing_aliases:
         if existing_alias not in aliases:  # should remove existing_alias
@@ -458,6 +473,7 @@ def add_alias_by_hash(
     edited_by: str,
     api_key_id: str | None = None,
 ):
+    # TODO: Add auth
     existing_aliases = read_aliases_by_hash(cursor, entry_hash)
     if alias not in existing_aliases:
         # add alias
@@ -482,6 +498,7 @@ def remove_alias_by_hash(
     edited_by: str,
     api_key_id: str | None = None,
 ):
+    # TODO: Add auth
     existing_aliases = read_aliases_by_hash(cursor, entry_hash)
     if alias in existing_aliases:  # should remove alias
         if (
@@ -511,6 +528,7 @@ def remove_alias(
     edited_by: str,
     api_key_id: str | None = None,
 ):
+    # TODO: Add auth
     existing_aliases = read_alias_row(cursor, alias)
     if existing_aliases is not None:  # should remove alias
         if (
@@ -541,6 +559,7 @@ def write_default_alias_by_uuid(
     api_key_id: str | None = None,
     ignore_existing_aliases: bool = False,
 ):
+    # TODO: Add auth
     if ignore_existing_aliases or len(read_aliases_by_uuid(cursor, entry_uuid)) == 0:
         add_alias_by_uuid(
             cursor,
@@ -558,6 +577,7 @@ def write_default_alias_by_hash(
     api_key_id: str | None = None,
     ignore_existing_aliases: bool = False,
 ):
+    # TODO: Add auth
     if ignore_existing_aliases or len(read_aliases_by_hash(cursor, entry_hash)) == 0:
         add_alias_by_hash(
             cursor,

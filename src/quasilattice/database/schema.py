@@ -8,7 +8,7 @@ import sqlite3
 import quasilattice
 import quasilattice.database.info
 
-CURRENT_SCHEMA_VERSION = 1
+CURRENT_SCHEMA_VERSION = 2
 
 logger = logging.getLogger("quasilattice")
 
@@ -57,13 +57,9 @@ def initialize_schema(cursor: sqlite3.Cursor):
     cursor.execute("PRAGMA foreign_keys = ON;")
 
     # create info table
-    cursor.execute(
-        """SELECT name FROM sqlite_master WHERE type='table' AND name='info';"""
-    )
+    cursor.execute("""SELECT name FROM sqlite_master WHERE type='table' AND name='info';""")
     if cursor.fetchone() is None:
-        cursor.execute(
-            "CREATE TABLE info(key TEXT PRIMARY KEY NOT NULL, value TEXT)"
-        )
+        cursor.execute("CREATE TABLE info(key TEXT PRIMARY KEY NOT NULL, value TEXT)")
         cursor.execute(
             "INSERT OR REPLACE INTO info VALUES(?, ?) ",
             ("quasilattice_version_when_created", quasilattice.__version__),
@@ -76,51 +72,35 @@ def initialize_schema(cursor: sqlite3.Cursor):
             "INSERT OR REPLACE INTO info VALUES(?, ?) ",
             ("database_schema_version", CURRENT_SCHEMA_VERSION),
         )
-    
+
     # create users table
-    cursor.execute(
-        """SELECT name FROM sqlite_master WHERE type='table' AND name='users';"""
-    )
+    cursor.execute("""SELECT name FROM sqlite_master WHERE type='table' AND name='users';""")
     if cursor.fetchone() == None:
         cursor.execute("""
             CREATE TABLE users (
-                user TEXT NOT NULL,
-                hashed_password TEXT,
-                timestamp FLOAT NOT NULL,
-                edited_by TEXT,
-                created_by TEXT,
-                is_deleted INTEGER NOT NULL,
+                name TEXT PRIMARY KEY NOT NULL,
+                password_hash TEXT,
                 is_admin INTEGER NOT NULL,
                 can_create_entries INTEGER NOT NULL,
-                hash BLOB NOT NULL,
-                PRIMARY KEY (user, timestamp)
             )""")
 
     # create api_keys table
-    cursor.execute(
-        """SELECT name FROM sqlite_master WHERE type='table' AND name='api_keys';"""
-    )
+    cursor.execute("""SELECT name FROM sqlite_master WHERE type='table' AND name='api_keys';""")
     if cursor.fetchone() == None:
         cursor.execute("""
             CREATE TABLE api_keys (
-                id TEXT NOT NULL,
-                hashed_key TEXT NOT NULL,
-                timestamp FLOAT NOT NULL,
-                owner TEXT NOT NULL,
-                is_deleted INTEGER NOT NULL,
+                id TEXT PRIMARY KEY NOT NULL,
+                key_hash TEXT NOT NULL,
+                owner TEXT NOT NULL REFERENCES users(name) ON DELETE CASCADE,
                 can_create_entries INTEGER NOT NULL,
-                note TEXT,
-                hash BLOB NOT NULL,
-                PRIMARY KEY (id, timestamp)
+                note TEXT
             )""")
         cursor.execute("""
-            CREATE INDEX index_api_keys_owner_time ON api_keys(owner, timestamp DESC);
+            CREATE INDEX index_api_keys_owner_time ON api_keys(owner);
         """)
 
     # create entries table
-    cursor.execute(
-        """SELECT name FROM sqlite_master WHERE type='table' AND name='entries';"""
-    )
+    cursor.execute("""SELECT name FROM sqlite_master WHERE type='table' AND name='entries';""")
     if cursor.fetchone() == None:
         cursor.execute("""
             CREATE TABLE entries (
@@ -129,23 +109,17 @@ def initialize_schema(cursor: sqlite3.Cursor):
                 timestamp FLOAT,
                 data BLOB,
                 data_zstd BLOB,
-                read_access TEXT,
                 CHECK (data IS NULL OR data_zstd IS NULL)
             )""")
         cursor.execute("""
             CREATE INDEX IF NOT EXISTS index_entries_uuid_time_hash ON entries(uuid, timestamp DESC, hash DESC)
         """)
         cursor.execute("""
-            CREATE INDEX IF NOT EXISTS index_entries_access_uuid_time_hash ON entries(read_access, uuid, timestamp DESC, hash DESC)
-        """)
-        cursor.execute("""
-            CREATE INDEX IF NOT EXISTS index_entries_access_hash_time ON entries(read_access, hash DESC)
+            CREATE INDEX IF NOT EXISTS index_entries_access_hash_time ON entries(hash DESC)
         """)
 
     # create edit_log table
-    cursor.execute(
-        """SELECT name FROM sqlite_master WHERE type='table' AND name='edit_log';"""
-    )
+    cursor.execute("""SELECT name FROM sqlite_master WHERE type='table' AND name='edit_log';""")
     if cursor.fetchone() == None:
         cursor.execute("""
             CREATE TABLE edit_log (
@@ -155,8 +129,6 @@ def initialize_schema(cursor: sqlite3.Cursor):
                 timestamp FLOAT NOT NULL,
                 edited_by TEXT,
                 api_key_id TEXT,
-                hash BLOB NOT NULL,
-                read_access TEXT,
                 PRIMARY KEY (entry_hash, timestamp)
             )""")
         cursor.execute("""
@@ -168,31 +140,6 @@ def initialize_schema(cursor: sqlite3.Cursor):
             ON edit_log(timestamp DESC, is_deletion ASC, entry_hash DESC);
         """)
 
-    # create aliases table
-    cursor.execute(
-        """SELECT name FROM sqlite_master WHERE type='table' AND name='aliases';"""
-    )
-    if cursor.fetchone() == None:
-        cursor.execute("""
-            CREATE TABLE aliases (
-                entry_hash BLOB,
-                entry_uuid BLOB,
-                alias TEXT NOT NULL,
-                timestamp FLOAT NOT NULL,
-                edited_by TEXT,
-                api_key_id TEXT,
-                hash BLOB NOT NULL,
-                read_access TEXT,
-                PRIMARY KEY (alias, timestamp)
-                CHECK (entry_uuid IS NULL OR entry_hash IS NULL)
-            )""")
-        cursor.execute(
-            "CREATE INDEX index_aliases_entry_uuid ON aliases(entry_uuid, timestamp)"
-        )
-        cursor.execute(
-            "CREATE INDEX index_aliases_entry_hash ON aliases(entry_hash, timestamp)"
-        )
-
     # create read_access table
     cursor.execute(
         """SELECT name FROM sqlite_master WHERE type='table' AND name='read_access';"""
@@ -200,25 +147,25 @@ def initialize_schema(cursor: sqlite3.Cursor):
     if cursor.fetchone() == None:
         cursor.execute("""
             CREATE TABLE read_access (
-                entry_hash BLOB,
+                entry_hash BLOB REFERENCES entries(hash) ON DELETE CASCADE,
                 entry_uuid BLOB,
-                read_access TEXT,
-                timestamp FLOAT NOT NULL,
-                edited_by TEXT,
-                api_key_id TEXT,
-                hash BLOB NOT NULL,
-                PRIMARY KEY (entry_hash, entry_uuid, timestamp, read_access),
+                user_name TEXT REFERENCES users(name) ON DELETE CASCADE,
+                api_key_id TEXT REFERENCES api_keys(id) ON DELETE CASCADE,
+                PRIMARY KEY (entry_hash, entry_uuid, user_name, api_key_id)
                 CHECK (
-                    (entry_uuid IS NOT NULL AND entry_hash IS NULL)
-                    OR (entry_uuid IS NULL AND entry_hash IS NOT NULL)
+                    (entry_hash IS NULL OR entry_uuid IS NULL) AND
+                    (user_name IS NULL OR api_key_id IS NULL)
                 )
             )""")
-        cursor.execute(
-            "CREATE INDEX index_read_access_read_access ON read_access(read_access)"
-        )
-        cursor.execute(
-            "CREATE INDEX index_read_access_timestamp ON read_access(timestamp)"
-        )
+        cursor.execute("""
+            CREATE INDEX index_read_access_entry_uuid ON read_access(entry_uuid);
+        """)
+        cursor.execute("""
+            CREATE INDEX index_read_access_user_name ON read_access(user_name);
+        """)
+        cursor.execute("""
+            CREATE INDEX index_read_access_api_key_id ON read_access(api_key_id);
+        """)
 
     # create write_access table
     cursor.execute(
@@ -227,25 +174,25 @@ def initialize_schema(cursor: sqlite3.Cursor):
     if cursor.fetchone() == None:
         cursor.execute("""
             CREATE TABLE write_access (
-                entry_hash BLOB,
+                entry_hash BLOB REFERENCES entries(hash) ON DELETE CASCADE,
                 entry_uuid BLOB,
-                write_access TEXT,
-                timestamp FLOAT NOT NULL,
-                edited_by TEXT,
-                api_key_id TEXT,
-                hash BLOB NOT NULL,
-                PRIMARY KEY (entry_hash, entry_uuid, timestamp, write_access),
+                user_name TEXT REFERENCES users(name) ON DELETE CASCADE,
+                api_key_id TEXT REFERENCES api_keys(id) ON DELETE CASCADE,
+                PRIMARY KEY (entry_hash, entry_uuid, user_name, api_key_id)
                 CHECK (
-                    (entry_uuid IS NOT NULL AND entry_hash IS NULL)
-                    OR (entry_uuid IS NULL AND entry_hash IS NOT NULL)
+                    (entry_hash IS NULL OR entry_uuid IS NULL) AND
+                    (user_name IS NULL OR api_key_id IS NULL)
                 )
             )""")
-        cursor.execute(
-            "CREATE INDEX index_write_access_write_access ON write_access(write_access)"
-        )
-        cursor.execute(
-            "CREATE INDEX index_write_access_timestamp ON write_access(timestamp)"
-        )
+        cursor.execute("""
+            CREATE INDEX index_write_access_entry_uuid ON write_access(entry_uuid);
+        """)
+        cursor.execute("""
+            CREATE INDEX index_write_access_user_name ON write_access(user_name);
+        """)
+        cursor.execute("""
+            CREATE INDEX index_write_access_api_key_id ON write_access(api_key_id);
+        """)
 
     # create referenced_files table
     cursor.execute(
@@ -258,7 +205,7 @@ def initialize_schema(cursor: sqlite3.Cursor):
                 time_file_modified INTEGER,
                 referenced_file_path TEXT
             )""")
-            
+
     # create metadata_tree table
     cursor.execute(
         """SELECT name FROM sqlite_master WHERE type='table' AND name='metadata_tree';"""
@@ -272,14 +219,13 @@ def initialize_schema(cursor: sqlite3.Cursor):
                 key TEXT NOT NULL,
                 value TEXT,
                 parent_uuid BLOB,
-                read_access TEXT,
                 FOREIGN KEY (parent_uuid) REFERENCES metadata_tree(uuid)
             )""")
         cursor.execute("""
             CREATE INDEX index_metadata_tree_entry_hash_key ON metadata_tree(entry_hash, key)
         """)
         cursor.execute("""
-            CREATE INDEX index_metadata_tree_entry_key_hash ON metadata_tree(key, entry_hash)
+            CREATE INDEX index_metadata_tree_key_entry_hash ON metadata_tree(key, entry_hash)
         """)
     quasilattice.database.info.update_info(cursor)
 

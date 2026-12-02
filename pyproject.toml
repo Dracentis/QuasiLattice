@@ -49,10 +49,11 @@ quasilattice = "quasilattice.cli:main"
 entrypoint = "quasilattice.http:app"
 
 [tool.ruff]
-line-length = 88
+line-length = 99
 
 [tool.ruff.format]
 quote-style = "double"
+indent-style = "space"
 
 [tool.ruff.lint]
 ignore = ["EXE001","EXE002"]

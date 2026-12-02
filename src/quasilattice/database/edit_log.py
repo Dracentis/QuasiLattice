@@ -14,6 +14,7 @@ logger = logging.getLogger("quasilattice")
 def read_edit_log_rows_after_time(
     cursor: sqlite3.Cursor, after_timestamp: float, limit: int = 500
 ) -> list[sqlite3.Row]:
+    # TODO: Add auth
     """Returns a list of edit_log rows after after_timestamp."""
     cursor.execute(
         """
@@ -29,6 +30,7 @@ def read_edit_log_rows_after_time(
 def read_edit_log_rows_before_time(
     cursor: sqlite3.Cursor, before_timestamp: float, limit: int = 500
 ) -> list[sqlite3.Row]:
+    # TODO: Add auth
     """Returns a list of edit_log rows before before_timestamp."""
     cursor.execute(
         """
@@ -44,6 +46,7 @@ def read_edit_log_rows_before_time(
 def read_edit_log_rows_after_hash(
     cursor: sqlite3.Cursor, after_hash: bytes, limit: int = 500
 ) -> list[sqlite3.Row]:
+    # TODO: Add auth
     """Returns a list of edit_log rows after after_hash."""
     cursor.execute(
         """
@@ -59,6 +62,7 @@ def read_edit_log_rows_after_hash(
 def read_edit_log_rows_before_hash(
     cursor: sqlite3.Cursor, before_hash: bytes, limit: int = 500
 ) -> list[sqlite3.Row]:
+    # TODO: Add auth
     """Returns a list of edit_log rows before before_hash."""
     cursor.execute(
         """
@@ -86,6 +90,7 @@ def update_edit_log_read_accesses(
     entry_hash: bytes,
     read_access_str: str,
 ):
+    # TODO: Add auth
     if entry_uuid is not None:
         cursor.execute(
             "UPDATE edit_log SET read_access = ? WHERE entry_uuid = ?",
@@ -99,6 +104,7 @@ def update_edit_log_read_accesses(
 
 
 def normalize_edit_log(edit_log: dict | sqlite3.Row | tuple) -> dict:
+    # TODO: Add auth
     if isinstance(edit_log, tuple):
         return convert_edit_log_to_dict(edit_log)
 

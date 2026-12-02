@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from quasilattice.http.auth import get_read_access
 import datetime
 import hashlib
 import json
@@ -401,6 +402,7 @@ def read_entry_row_by_id(
         if entry_row is not None:
             return entry_row
     return read_entry_row_by_hash(cursor, entry_id, include_deleted)
+
 
 def read_entries_by_ids(
     cursor: sqlite3.Cursor,
@@ -873,6 +875,9 @@ def read_entries_by_filter(
     api_key_ids: list[str] | None = None,
 ) -> dict[str, dict | list | str | float | int | bool | bytes | None]:
     # TODO: add auth
+    auth_filter, auth_parameters = _generate_auth_filter(
+        require_read_access, user, api_key_ids
+    )
     """Returns a list of all (not deleted and not outdated) entries that match the filter."""
     return {
         (
@@ -1059,11 +1064,11 @@ def _generate_auth_filter(
         auth_filter_parts = []
         if user is not None:
             auth_filter_parts.append("read_access LIKE ?")
-            auth_parameters.append(user)
+            auth_parameters.append(rfc8785.dumps(user).decode("utf-8"))
         if api_key_ids is not None:
-            for api_key in api_key_ids:
+            for api_key_id in api_key_ids:
                 auth_filter_parts.append("read_access LIKE ?")
-                auth_parameters.append(api_key_ids)
+                auth_parameters.append(rfc8785.dumps(api_key_id).decode("utf-8"))
         if len(auth_filter_parts) > 0:
             auth_filter = "(" + " OR ".join(auth_filter_parts) + ") AND"
         else:
@@ -1078,16 +1083,19 @@ def write_entry(
     entry: typing.Mapping | typing.Sequence | str | float | bool | bytes,
     require_access: bool = False,
     user: str | None = None,
-    hashed_api_keys: list[str] | None = None,
+    api_key_ids: list[str] | None = None,
 ) -> bytes:
-    if require_access:
-        raise PermissionError("Unauthorized")
-    elif user is None:
+    if user is None:
         user = ""
         api_key_id = None
-        if len(hashed_api_keys) > 0:
-            api_key_rows = quasilattice.database.api_keys.read_api_keys_by_hashed_key(cursor, hashed_api_keys)
-            if api_key_rows:
+        if len(api_key_hashes) > 0:
+            api_key_rows = quasilattice.database.api_keys.read_api_keys_by_id(cursor, api_key_ids)
+            api_key_row = next((row for row in api_key_rows if row["can_create_entries"]), None)
+            if api_key_row == None:
+                user = api_key_row["user"]
+                api_key_id = api_key_row["id"]
+            elif require_access:
+                raise PermissionError("Unauthorized") # TODO: add write access check
                 user = api_key_rows[0]["owner"]
                 api_key_id = api_key_rows[0]["id"]
     else:
@@ -1148,16 +1156,7 @@ def write_entry(
     )
     edit_log_row = cursor.fetchone()
     if edit_log_row is None or edit_log_row["is_deletion"]:  # avoid duplicate edits
-        validated_timestamp = entry_timestamp
-        if (
-            validated_timestamp is None
-            or validated_timestamp + 1 > time.time()  # 1 second of leniency
-            or (
-                edit_log_row is not None
-                and edit_log_row["timestamp"] > validated_timestamp
-            )
-        ):
-            validated_timestamp = time.time()
+        timestamp = time.time()
         if (
             "quasilattice" in quasilattice.config
             and "archive_mode" in quasilattice.config["quasilattice"]
@@ -1167,12 +1166,12 @@ def write_entry(
             if entry_uuid is not None:
                 cursor.execute(
                     "DELETE FROM edit_log WHERE entry_uuid = ? AND timestamp < ?",
-                    (entry_uuid, validated_timestamp),
+                    (entry_uuid, timestamp),
                 )
             else:
                 cursor.execute(
                     "DELETE FROM edit_log WHERE entry_hash = ? AND timestamp < ?",
-                    (entry_hash, validated_timestamp),
+                    (entry_hash, timestamp),
                 )
         quasilattice.database.edit_log.write_edit_log(
             cursor,
@@ -1180,7 +1179,7 @@ def write_entry(
                 "entry_hash": entry_hash,
                 "entry_uuid": entry_uuid,
                 "is_deletion": False,
-                "timestamp": validated_timestamp,
+                "timestamp": timestamp,
                 "edited_by": edited_by,
                 "api_key_id": api_key_id,
                 "read_access": read_access_str,
@@ -1323,6 +1322,7 @@ def delete_entry_by_hash(
                 "timestamp": time.time(),
                 "edited_by": edited_by,
                 "api_key_id": api_key_id,
+                "read_access": quasilattice.database.read_access.read_read_accesses_by_hash(cursor, entry_hash, edited_by, api_key_id),
             },
         )
     if (

@@ -24,7 +24,7 @@ def update_info(cursor: sqlite3.Cursor):
             if database_schema_version_row is None
             else database_schema_version_row["value"]
         )
-        if int(found) < quasilattice.database.schema.CURRENT_SCHEMA_VERSION:
+        if int(found) == 2:
             # update schema version
             cursor.execute(
                 "INSERT OR REPLACE INTO info VALUES(?, ?) ",

@@ -1,13 +1,28 @@
+from . import cli, database, http, markup
+from .quasilattice import (
+    config,
+    default_alias_length,
+    entries,
+    entry,
+    get_config_path,
+    init,
+    run,
+    write_entry,
+)
+
 __version__ = "0.4.4"
 
-from . import quasilattice as _quasilattice
-from .quasilattice import *
-
-for _name in ("config", "config_path", "current_default_alias_length", "sync_thread", "last_sync_time"):
-    globals().pop(_name, None)
-del _name
-
-def __getattr__(name):
-    return getattr(_quasilattice, name)
-
-_quasilattice.init()
+__all__ = [
+    "cli",
+    "config",
+    "database",
+    "default_alias_length",
+    "entries",
+    "entry",
+    "get_config_path",
+    "http",
+    "init",
+    "markup",
+    "run",
+    "write_entry",
+]

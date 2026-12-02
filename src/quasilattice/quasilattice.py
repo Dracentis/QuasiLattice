@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 import logging
 import logging.handlers
@@ -16,15 +17,21 @@ import tomllib
 
 import quasilattice.database
 
-logger = logging.getLogger("quasilattice")
-
 config = {}
-config_path = os.path.join(os.path.expanduser("~"), ".quasilattice", "config.toml")
+_config_path = os.path.join(os.path.expanduser("~"), ".quasilattice", "config.toml")
+_default_alias_length = 1
 
-current_default_alias_length = 1
+_initialized = False
+_init_lock = threading.RLock()
 
-sync_thread = None
-last_sync_time = time.time()
+_sync_thread = None
+_last_sync_time = time.time()
+
+def get_config_path() -> str | None:
+    return _config_path
+
+def default_alias_length() -> int:
+    return _default_alias_length
 
 
 class _LogFormatter(logging.Formatter):
@@ -49,13 +56,11 @@ class _LogFormatter(logging.Formatter):
             record.levelname = original_levelname
 
 
-# init fallback logger
-logger.setLevel(20)
-for handler in logger.handlers[:]:
-    logger.removeHandler(handler)
-stderr_handler = logging.StreamHandler(sys.stderr)
-stderr_handler.setFormatter(_LogFormatter("%(levelname)s %(name)s: \t%(message)s"))
-logger.addHandler(stderr_handler)
+logger = logging.getLogger("quasilattice")
+if not logger.hasHandlers():
+    stderr_handler = logging.StreamHandler(sys.stderr)
+    stderr_handler.setFormatter(_LogFormatter("%(levelname)s %(name)s: \t%(message)s"))
+    logger.addHandler(stderr_handler)
 
 
 def init(
@@ -65,99 +70,114 @@ def init(
     start_background_sync: bool = False,
     config_override: dict[str, typing.Any] | None = None,
 ):
-    if config_path is None:
-        if os.path.join("etc","quasilattice") and os.path.isfile(
-            os.path.join("etc","quasilattice","config.toml")
-        ):
-            config_path = os.path.join("etc","quasilattice","config.toml")
-        elif os.path.isdir(
-            os.path.join(os.path.expanduser("~"), ".config", "quasilattice")
-        ) and os.path.isfile(os.path.join(os.path.expanduser("~"), ".config", "quasilattice", "config.toml")):
-            config_path = os.path.join(os.path.expanduser("~"), ".config", "quasilattice", "config.toml")
+    global _initialized
+    with _init_lock:
+        if config_path is None:
+            if os.path.join("etc","quasilattice") and os.path.isfile(
+                os.path.join("etc","quasilattice","config.toml")
+            ):
+                config_path = os.path.join("etc","quasilattice","config.toml")
+            elif os.path.isdir(
+                os.path.join(os.path.expanduser("~"), ".config", "quasilattice")
+            ) and os.path.isfile(os.path.join(os.path.expanduser("~"), ".config", "quasilattice", "config.toml")):
+                config_path = os.path.join(os.path.expanduser("~"), ".config", "quasilattice", "config.toml")
+            else:
+                config_path = os.path.join(os.path.expanduser("~"), ".quasilattice", "config.toml")
+        sys.modules[__name__].config_path = config_path
+
+        # load config
+        created_default_config = False
+        if not os.path.isfile(config_path):
+            write_default_config_file()
+            created_default_config = True
+
+        with open(config_path, "rb") as config_file:
+            new_config = tomllib.load(config_file)
+        if config_override is not None:
+            for section, values in config_override.items():
+                new_config.setdefault(section, {}).update(values)
+        if log_level is not None:
+            new_config["logging"]["log_level"] = log_level
+        if log_path is not None:
+            new_config["logging"]["log_path"] = log_path
+        config.update(new_config)
+        for key in config.keys() - new_config.keys():
+            del config[key]
+        validate_config()
+
+        # setup logging
+        logger.setLevel(60 - config["logging"]["log_level"] * 10)
+        for handler in logger.handlers[:]:
+            logger.removeHandler(handler)
+            if isinstance(handler, logging.FileHandler):
+                handler.close()
+        if config["logging"]["log_to_stderr"]:
+            stderr_handler = logging.StreamHandler(sys.stderr)
+            stderr_handler.setFormatter(
+                _LogFormatter("%(levelname)s %(name)s: \t%(message)s")
+            )
+            logger.addHandler(stderr_handler)
+        if config["logging"]["log_to_file"]:
+            log_dir = os.path.dirname(config["logging"]["log_path"])
+            if log_dir:
+                os.makedirs(log_dir, exist_ok=True)
+            file_handler = logging.handlers.RotatingFileHandler(
+                config["logging"]["log_path"],
+                maxBytes=config["logging"]["max_log_file_size_bytes"],
+                backupCount=config["logging"]["log_file_backup_count"],
+            )
+            file_handler.setFormatter(
+                logging.Formatter("%(asctime)s %(levelname)s %(name)s: \t%(message)s")
+            )
+            logger.addHandler(file_handler)
+        for uv_logger_name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+            uv_logger = logging.getLogger(uv_logger_name)
+            uv_logger.handlers = logger.handlers
+            uv_logger.setLevel(logger.level)
+            uv_logger.propagate = False
+        if created_default_config:
+            logger.info(f"No config file found. Created default config at {config_path}")
         else:
-            config_path = os.path.join(os.path.expanduser("~"), ".quasilattice", "config.toml")
-    sys.modules[__name__].config_path = config_path
+            logger.debug(f"Config file successfully loaded from {config_path}")
 
-    # load config
-    created_default_config = False
-    if not os.path.isfile(config_path):
-        write_default_config_file()
-        created_default_config = True
-    global config
-    with open(config_path, "rb") as config_file:
-        config = tomllib.load(config_file)
-        config_file.close()
-    if config_override is not None:
-        config = config | config_override
-    validate_config()
-    if log_level is not None:
-        config["logging"]["log_level"] = log_level
-    if log_path is not None:
-        config["logging"]["log_path"] = log_path
+        # init database
+        quasilattice.database.validate_database()
 
-    # setup logging
-    logger.setLevel(60 - config["logging"]["log_level"] * 10)
-    for handler in logger.handlers[:]:
-        logger.removeHandler(handler)
-        if isinstance(handler, logging.FileHandler):
-            handler.close()
-    if config["logging"]["log_to_stderr"]:
-        stderr_handler = logging.StreamHandler(sys.stderr)
-        stderr_handler.setFormatter(
-            _LogFormatter("%(levelname)s %(name)s: \t%(message)s")
-        )
-        logger.addHandler(stderr_handler)
-    if config["logging"]["log_to_file"]:
-        log_dir = os.path.dirname(config["logging"]["log_path"])
-        if log_dir:
-            os.makedirs(log_dir, exist_ok=True)
-        file_handler = logging.handlers.RotatingFileHandler(
-            config["logging"]["log_path"],
-            maxBytes=config["logging"]["max_log_file_size_bytes"],
-            backupCount=config["logging"]["log_file_backup_count"],
-        )
-        file_handler.setFormatter(
-            logging.Formatter("%(asctime)s %(levelname)s %(name)s: \t%(message)s")
-        )
-        logger.addHandler(file_handler)
-    for uv_logger_name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
-        uv_logger = logging.getLogger(uv_logger_name)
-        uv_logger.handlers = logger.handlers
-        uv_logger.setLevel(logger.level)
-        uv_logger.propagate = False
-    if created_default_config:
-        logger.info(f"No config file found. Created default config at {config_path}")
-    else:
-        logger.debug(f"Config file successfully loaded from {config_path}")
+        # create files directory
+        os.makedirs(config["quasilattice"]["files_dir"], exist_ok=True)
 
-    # init database
-    quasilattice.database.validate_database()
+        # TODO: load plugins here
 
-    # create files directory
-    os.makedirs(config["quasilattice"]["files_dir"], exist_ok=True)
+        # start the sync thread
+        if config["sync"]["enabled"] and start_background_sync:
+            start_sync_job()
+        
+        _initialized = True
 
-    # TODO: load plugins here
+def _ensure_init():
+    if not _initialized:
+        with _init_lock:
+            if not _initialized:
+                init()
 
-    # start the sync thread
-    if config["sync"]["enabled"] and start_background_sync:
-        start_sync_job()
-
+def _requires_init(func):
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        _ensure_init()
+        return func(*args, **kwargs)
+    return wrapper
 
 def validate_config():
-    global config
-    global current_default_alias_length
-    if not config:
-        config = {}
-
+    global _default_alias_length
     if "quasilattice" not in config:
         config["quasilattice"] = {}
     if "database_path" not in config["quasilattice"]:
         config["quasilattice"]["database_path"] = os.path.join(
-            os.path.dirname(config_path), "quasilattice.db"
+            os.path.dirname(_config_path), "quasilattice.db"
         )
     if "files_dir" not in config["quasilattice"]:
         config["quasilattice"]["files_dir"] = os.path.join(
-            os.path.dirname(config_path), "files"
+            os.path.dirname(_config_path), "files"
         )
     if "max_file_size_gb" not in config["quasilattice"]:
         config["quasilattice"]["max_file_size_gb"] = 10
@@ -167,8 +187,8 @@ def validate_config():
         config["quasilattice"]["generate_default_aliases"] = True
     if "default_alias_length" not in config["quasilattice"]:
         config["quasilattice"]["default_alias_length"] = 4
-    current_default_alias_length = max(
-        current_default_alias_length, config["quasilattice"]["default_alias_length"]
+    _default_alias_length = max(
+        _default_alias_length, config["quasilattice"]["default_alias_length"]
     )
     if "default_alias_characters" not in config["quasilattice"]:
         config["quasilattice"]["default_alias_characters"] = "0123456789acdefhjkmnprtwz"
@@ -200,7 +220,7 @@ def validate_config():
         config["logging"]["log_file_backup_count"] = 3
     if "log_path" not in config["logging"]:
         config["logging"]["log_path"] = os.path.join(
-            os.path.dirname(config_path), "quasilattice.log"
+            os.path.dirname(_config_path), "quasilattice.log"
         )
 
     if "http" not in config:
@@ -218,18 +238,18 @@ def validate_config():
 
 
 def write_default_config_file():
-    os.makedirs(os.path.dirname(config_path), exist_ok=True)
-    with open(config_path, "w") as file:
+    os.makedirs(os.path.dirname(_config_path), exist_ok=True)
+    with open(_config_path, "w") as file:
         file.write(f"""# This is the default QuasiLattie config file.
 # You may want to modify these settings.
 
 [quasilattice]
 
 # Path to the SQLite database file:
-database_path = "{os.path.join(os.path.dirname(config_path), "quasilattice.db")}"
+database_path = "{os.path.join(os.path.dirname(_config_path), "quasilattice.db")}"
 
 # Directory to store files associated with lattice entries:
-files_dir = "{os.path.join(os.path.dirname(config_path), "files")}"
+files_dir = "{os.path.join(os.path.dirname(_config_path), "files")}"
 
 # Max file size in gigabytes (default: 10):
 max_file_size_gb = 10
@@ -298,7 +318,7 @@ log_file_backup_count = 3
 log_to_stderr = true
 
 # Log path determines where the log file is written to:
-log_path = "{os.path.join(os.path.dirname(config_path), "quasilattice.log")}"
+log_path = "{os.path.join(os.path.dirname(_config_path), "quasilattice.log")}"
 
 
 [http]
@@ -319,11 +339,11 @@ api_key_length = 20
 
 """)
 
-
+@_requires_init
 def sync_with_peers():
     pass  # TODO: implement syncing
 
-
+@_requires_init
 def start_sync_job():
     global sync_thread
     if sync_thread is None:
@@ -365,6 +385,7 @@ def run(
 
 
 # region entries
+@_requires_init
 def entry(
     entry_id: uuid.UUID | str | bytes, include_deleted: bool = False
 ) -> dict | None:
@@ -375,6 +396,7 @@ def entry(
         return quasilattice.database.read_entry_by_id(cursor, entry_id, include_deleted)
 
 
+@_requires_init
 def entry_hash(
     entry_id: uuid.UUID | str | bytes, include_deleted: bool = False
 ) -> bytes | None:
@@ -389,6 +411,7 @@ def entry_hash(
     return None
 
 
+@_requires_init
 def entries(
     entry_ids: str | typing.Iterable[uuid.UUID | str | bytes] = [],
     limit: int = 500,
@@ -445,6 +468,7 @@ def entries(
         return quasilattice.database.read_entries_by_id(cursor,entry_ids,limit,include_deleted)
 
 
+@_requires_init
 def entry_versions(
     entry_id: uuid.UUID | str | bytes,
     limit: int = 500,
@@ -464,6 +488,7 @@ def entry_versions(
         )
 
 
+@_requires_init
 def entry_version_hashes(
     entry_id: uuid.UUID | str | bytes,
     limit: int = 500,
@@ -483,6 +508,7 @@ def entry_version_hashes(
         )
 
 
+@_requires_init
 def entries_by_filter(
     filter: str,
     limit: int = 500,
@@ -500,6 +526,7 @@ def entries_by_filter(
         )
 
 
+@_requires_init
 def write_entry(
     entry_dict: dict,
     edited_by: str = "",
@@ -523,6 +550,7 @@ def write_entry(
         return entry_id
 
 
+@_requires_init
 def delete_entry(
     entry_id: uuid.UUID | str | bytes,
     edited_by: str = "",
@@ -547,6 +575,7 @@ def delete_entry(
         connection.commit()
 
 
+@_requires_init
 def undelete_entry(
     entry_id: uuid.UUID | str | bytes,
     edited_by: str = "",
@@ -575,6 +604,7 @@ def undelete_entry(
 
 
 # region aliases
+@_requires_init
 def aliases(
     entry_id: uuid.UUID | str | bytes | None = None, limit: int = 500
 ) -> list[str]:
@@ -595,6 +625,7 @@ def aliases(
     return []
 
 
+@_requires_init
 def add_alias(
     alias: str,
     entry_id: uuid.UUID | str | bytes,
@@ -624,6 +655,7 @@ def add_alias(
         connection.commit()
 
 
+@_requires_init
 def remove_alias(
     alias: str,
     entry_id: uuid.UUID | str | bytes,
@@ -657,6 +689,7 @@ def remove_alias(
 
 
 # region files
+@_requires_init
 @contextlib.contextmanager
 def file(file_id: uuid.UUID | str | bytes):
     with quasilattice.database.connection() as connection:
@@ -680,6 +713,7 @@ def file(file_id: uuid.UUID | str | bytes):
             yield file_handle
 
 
+@_requires_init
 def add_file(
     path_to_file: str,
     entry_id: uuid.UUID | str | bytes | None = None,
@@ -773,6 +807,7 @@ def add_file(
     return entry_id
 
 
+@_requires_init
 def remove_file(
     file_id: uuid.UUID | str | bytes,
     edited_by: str = "",
